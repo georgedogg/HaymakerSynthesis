@@ -1,0 +1,8 @@
+bin/
+obj/
+build/
+dumps/
+downloads/
+*.user
+*.log
+__pycache__/

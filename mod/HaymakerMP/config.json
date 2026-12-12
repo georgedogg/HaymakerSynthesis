@@ -1,0 +1,9 @@
+{
+  "PlayerName": "",
+  "Port": 27778,
+  "EnableSteam": true,
+  "EnableLan": true,
+  "PoseSendHz": 40,
+  "InterpDelayMs": 90,
+  "DefaultMaxPlayers": 4
+}

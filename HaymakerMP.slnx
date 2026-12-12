@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/HaymakerMP.Core/HaymakerMP.Core.csproj" />
+    <Project Path="src/HaymakerMP.Installer/HaymakerMP.Installer.csproj" />
+    <Project Path="src/HaymakerMP.Sidecar/HaymakerMP.Sidecar.csproj" />
+    <Project Path="src/HaymakerMP.Steam/HaymakerMP.Steam.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/HaymakerMP.Tests/HaymakerMP.Tests.csproj" />
+  </Folder>
+</Solution>

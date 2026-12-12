@@ -94,6 +94,12 @@ dotnet test tests/HaymakerMP.Tests
 powershell -ExecutionPolicy Bypass -File tools/build_release.ps1   # tests, then builds build/release/HaymakerMP-Setup.exe
 ```
 
+## License
+
+HaymakerSynthesis is free software, licensed under the [GNU General Public License v3.0](LICENSE). You can use,
+change and share it, but versions you distribute must also be GPL-3.0 with their source available.
+Bundled third-party components keep their own licenses (see below).
+
 ## Credits
 
 - [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) (MIT) — bundled mod loader. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

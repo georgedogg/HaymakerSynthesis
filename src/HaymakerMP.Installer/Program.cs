@@ -55,7 +55,7 @@ sealed class SetupForm : Form
 
     public SetupForm()
     {
-        Text = "HaymakerMP 0.3.0 Setup";
+        Text = "HaymakerMP 0.3.1 Setup";
         Width = 640; Height = 420; StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 10);
         _core = new InstallerCore(Log);

@@ -411,7 +411,7 @@ public sealed class GameSession : IDisposable
             case Msg.ObjDestroy:
             {
                 uint oid = r.U32();
-                if (_objects.TryGetValue(oid, out var o) && (o.Creator == id || o.Kind == ObjKind.Level))
+                if (_objects.TryGetValue(oid, out var o) && (o.Creator == id || o.Authority == id || o.Kind == ObjKind.Level))
                 {
                     _objects.Remove(oid);
                     var w = Protocol.Begin(Msg.ObjDestroy); w.U32(oid);

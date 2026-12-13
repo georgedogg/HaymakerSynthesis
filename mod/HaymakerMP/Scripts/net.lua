@@ -159,6 +159,7 @@ function M.tick()
         if not M.online then outQ = {} return end
     end
     local payload = table.concat(outQ, "\n")
+    local askedList = ("\n" .. payload):find("\nLIST") ~= nil or ("\n" .. payload):find("\nREFRESH") ~= nil
     outQ = {}
     local ok, err = pcall(function()
         if #payload > 0 then w:write(payload, "\n") end
@@ -178,7 +179,7 @@ function M.tick()
         handleLine(split(line))
     end
     for id, rp in pairs(M.remotes) do if not rp.seen then M.remotes[id] = nil end end
-    if M._list then M.servers = M._list end
+    if M._list or askedList then M.servers = M._list or {} end
     M.scores = M._scores or {}
     M.match = M._match
 end

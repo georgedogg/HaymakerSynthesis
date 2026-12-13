@@ -6,3 +6,4 @@ downloads/
 *.user
 *.log
 __pycache__/
+.claude/

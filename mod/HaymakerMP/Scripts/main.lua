@@ -1,7 +1,7 @@
 -- HaymakerMP: player-hosted multiplayer PvP for Haymaker (UE4SS Lua bridge).
 -- Game thread work only: read the local VR pose, exchange one frame with the networking sidecar,
 -- drive remote avatars, detect strikes, apply authoritative damage, run the VR menu.
-MOD_VERSION = "0.3.0"
+MOD_VERSION = "0.3.1"
 local src = debug.getinfo(1, "S").source:gsub("^@", ""):gsub("\\", "/")
 MOD_DIR = src:match("^(.*/)Scripts/[^/]+$") or "Mods/HaymakerMP/"
 
@@ -48,7 +48,10 @@ net.on("MAPREQ", function(t)
     local who = tonumber(t[3])
     local name = (net.scores[who] and net.scores[who].name) or ("Player " .. who)
     if net.chooseMap then menu.toast(name .. " picked " .. maps.label(net.dec(t[4])), 3)
-    else menu.toast(name .. " asks for " .. maps.label(net.dec(t[4])) .. " (menu > Go to map)", 6) end
+    else
+        pcall(menu.setHostMap, net.dec(t[4]))
+        menu.toast(name .. " asks for " .. maps.label(net.dec(t[4])) .. " (menu > Change Map)", 6)
+    end
 end)
 net.on("OBJ", items.onAnnounce)
 net.on("OBJDEL", items.onDestroy)
@@ -88,12 +91,7 @@ local function menuGesture(me)
     end
 end
 
-local function headAndYaw()
-    local pawn = ue.pawn()
-    if not pawn or not ue.valid(pawn.VRCameraComponent) then return nil end
-    local cam = pawn.VRCameraComponent
-    return cam:K2_GetComponentLocation(), cam:K2_GetComponentRotation().Yaw
-end
+local function headAndYaw() return pose.viewer() end
 
 RegisterKeyBind(Key.M, { ModifierKey.CONTROL }, function()
     ExecuteInGameThread(function()
@@ -110,6 +108,7 @@ local wasInSession = false
 local diagItemMap, diagItemUntil = nil, 0   -- self-test: spawn an item once this map is loaded
 local diagNext = 0
 local aiRestoreChecked = false
+local onMapLogged = nil
 local diagLog = 0
 local TRACE = flag("diag_trace.flag")
 local function step(name)
@@ -142,10 +141,18 @@ local function tick()
     end
     if inSession and wantMap and os.clock() - lastMapCheck > 2 then
         lastMapCheck = os.clock()
-        if not maps.isLoaded(wantMap) and not maps.loading() then maps.load(wantMap) end
+        if maps.isLoaded(wantMap) then
+            maps.resetTries()
+            if onMapLogged ~= wantMap then
+                onMapLogged = wantMap
+                ue.log(string.format("on session map %s (game MapNames %s, levels [%s])", wantMap, tostring(maps.currentEnum()), table.concat(maps.loadedLevels(), ",")))
+            end
+        elseif not maps.loading() then maps.load(wantMap) end
     end
 
-    local sameMap = not wantMap or maps.isLoaded(wantMap)
+    -- Players are shown unless we know we're on a different map than the session. If the map can't be
+    -- detected after loading it, assume we're there rather than hiding everyone.
+    local sameMap = not maps.loading() and (not wantMap or maps.isLoaded(wantMap) or maps.gaveUp(wantMap))
     if inSession and sameMap and not combat.hasSpawnPoint() and me and not maps.loading() then
         local pawn = ue.pawn()
         if pawn then pcall(function() combat.setSpawnPoint(pawn:K2_GetActorLocation()) end) end

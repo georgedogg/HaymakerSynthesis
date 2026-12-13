@@ -1,4 +1,4 @@
-# HaymakerMP 0.3.0: multiplayer PvP for Haymaker (PCVR)
+# HaymakerMP 0.3.1: multiplayer PvP for Haymaker (PCVR)
 
 HaymakerMP adds player-hosted multiplayer to Haymaker (Steam app 2855020). One player hosts a listen server from inside the game. Friends then join through the in-VR server browser: over LAN, over the internet through Steam (no port forwarding), or by direct IP.
 
@@ -73,17 +73,15 @@ round length (1–5 min) and whether the game's own AI fighters spawn (default O
 - The winner stays on and fights the next person in line; the loser goes to the back of the line. The knocked-out
   fighter stays down until the next fight starts.
 - If a fighter leaves, the other wins. The **Scores** page shows fights won.
-The host picks the starting map when creating the server. While in a server, open the menu and use **< > Go to map**:
+The host picks the starting map when creating the server. While in a server, open the menu and use **Change Map**:
 the host can always switch, and other players can too when the host left **Players pick map** on (the default).
 Everyone is moved to the new map together. Maps: Hotel Lobby, Night Market, Subway, Rooftop, Hotel Roof, Octagon,
 Punch Club, Brick Arena, Bar, Alley, Elevator, Gym, Dojo, Home.
 
 ### Sandbox items
-**Spawn Items** in the menu spawns any of the game's 22 weapons/props (bats, pipes, knives, bottles, bricks, pipe bomb,
-revolver…) in front of you. In a server they're shared: everyone sees the same item, and whoever picks it up controls
-it, so others see it in your hand, swung and thrown. Items spawned from the game's own sandbox menu and items lying in
-the map are shared the same way once spawned or picked up. **Clear my items** removes yours for everyone. Items are
-cleared when the map changes.
+Spawn weapons and props with **the game's own sandbox spawn menu**, as usual. In a server they're shared: everyone
+sees the same item, and whoever picks it up controls it, so others see it in your hand, swung and thrown. Items lying
+in the map are shared the same way once picked up. Items are cleared when the map changes.
 
 ### Health, damage and knock-outs
 - Everyone starts with 100 health. Your health and score float above your left wrist; other players have a name
@@ -187,7 +185,15 @@ cleared when the map changes.
   a headset (no player body without one). Corners are 1.5 m either side of where you entered the map, not marked
   positions in the cage.
 
-**Not yet tested:** a real two-headset match. No second headset or second PC was available during development. Feel, damage tuning and strike detection thresholds need play-testing, and they are easy to adjust in `combat.lua` and the host's `CombatConfig`.
+**0.3.1 (fixes after the first real two-headset session):** players were reset every 30 s and couldn't see each
+other — the map check never matched how the game loads maps, so it kept reloading the map and hid remote players.
+The map is now read from the game's own "Current Level", reloads are capped, and players stay visible. Also: head and
+hand tracking read from the camera you actually see through, avatars no longer collide with you, a rebuilt VR menu
+(bigger buttons, front-only presses, paging), and the custom Spawn Items page is gone — items from the game's own
+sandbox spawn menu are shared. Verified: 37 tests, and the scripts load in game with no errors. Not yet verified in a
+two-player session.
+
+**Not yet tested:** a long two-headset match. No second headset or second PC was available during development. Feel, damage tuning and strike detection thresholds need play-testing, and they are easy to adjust in `combat.lua` and the host's `CombatConfig`.
 
 **Limitations:**
 

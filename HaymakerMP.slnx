@@ -2,6 +2,8 @@
   <Folder Name="/src/">
     <Project Path="src/HaymakerMP.Core/HaymakerMP.Core.csproj" />
     <Project Path="src/HaymakerMP.Installer/HaymakerMP.Installer.csproj" />
+    <Project Path="src/HaymakerMP.Quest/HaymakerMP.Quest.csproj" />
+    <Project Path="src/HaymakerMP.QuestTool/HaymakerMP.QuestTool.csproj" />
     <Project Path="src/HaymakerMP.Sidecar/HaymakerMP.Sidecar.csproj" />
     <Project Path="src/HaymakerMP.Steam/HaymakerMP.Steam.csproj" />
   </Folder>

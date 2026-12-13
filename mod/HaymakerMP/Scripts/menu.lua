@@ -68,7 +68,8 @@ local VIS_HELP = {
 }
 local ROUND_SECS = { 60, 90, 120, 180, 300 }
 local RESPAWN = { 3, 5, 8, 10, 15, 30 }
-local host = { name = "", max = 4, password = "", vis = 0, pvp = true, ff = true, respawn = 5,   -- ff: no teams yet, always sent as 1 mapIdx = 1, chooseMap = true,
+-- ff: no teams yet, always sent as 1
+local host = { name = "", max = 4, password = "", vis = 0, pvp = true, ff = true, respawn = 5, mapIdx = 1, chooseMap = true,
                mode = 0, rounds = 3, roundSecs = 120, ai = false }
 local browser = { source = "All", page = 1 }
 local friendPage = 1

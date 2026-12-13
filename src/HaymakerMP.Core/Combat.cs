@@ -71,7 +71,8 @@ public sealed class CombatantState
     public readonly PoseHistory History = new();
 }
 
-public enum HitVerdict { Accepted, Duplicate, Cooldown, UnknownPlayer, SelfHit, TargetDead, AttackerDead, PvpDisabled, SpeedImplausible, TooSlow, LimbNotThere, TargetNotThere, TooOld, NotInFight }
+public enum HitVerdict { Accepted, Duplicate, Cooldown, UnknownPlayer, SelfHit, TargetDead, AttackerDead, PvpDisabled, SpeedImplausible, TooSlow, LimbNotThere, TargetNotThere, TooOld, NotInFight,
+    UnknownEnemy, EnemyDead, EnemyNotThere }
 
 /// <summary>
 /// Authoritative combat on the host. Clients only claim hits; this class checks each claim against the

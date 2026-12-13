@@ -1,7 +1,7 @@
 -- HaymakerMP: player-hosted multiplayer PvP for Haymaker (UE4SS Lua bridge).
 -- Game thread work only: read the local VR pose, exchange one frame with the networking sidecar,
 -- drive remote avatars, detect strikes, apply authoritative damage, run the VR menu.
-MOD_VERSION = "0.3.1"
+MOD_VERSION = "0.4.0"
 local src = debug.getinfo(1, "S").source:gsub("^@", ""):gsub("\\", "/")
 MOD_DIR = src:match("^(.*/)Scripts/[^/]+$") or "Mods/HaymakerMP/"
 
@@ -11,8 +11,10 @@ local pose = require("pose")
 local avatars = require("avatars")
 local combat = require("combat")
 local menu = require("menu")
+local gamemenu = require("gamemenu")
 local maps = require("maps")
 local items = require("items")
+local enemies = require("enemies")
 local mma = require("mma")
 
 local function flag(name)
@@ -26,6 +28,14 @@ ue.log("HaymakerMP " .. MOD_VERSION .. " loaded from " .. MOD_DIR)
 -- ------------------------------------------------------------------ session events
 
 local wantMap = nil   -- map the session is on; we load it when it differs from ours
+-- What the game's own "Current Level" was when the session map last changed. If the game later moves to a
+-- different map than the session's, the player chose it in the game's own menu (our loads only go to wantMap).
+local enumAtIntent = nil
+local function setWant(map)
+    if map ~= wantMap then enumAtIntent = maps.currentEnum() end
+    wantMap = map
+end
+local followAt, revertNoticeAt = 0, 0
 
 net.on("HOSTING", function(t)
     ue.log("hosting " .. net.dec(t[3]) .. " on UDP " .. t[4])
@@ -34,11 +44,17 @@ end)
 net.on("CONN", function(t)
     local map = net.dec(t[4])
     menu.toast("Joined " .. net.dec(t[3]), 4)
-    wantMap = map
+    setWant(map)
     combat.setSpawnPoint(nil)
 end)
+net.onEnemy = enemies.onPose
+net.on("ENEMY", enemies.onAnnounce)
+net.on("ENEMYST", enemies.onState)
+net.on("ENEMYDEL", enemies.onDestroy)
+net.on("EHIT", enemies.onHit)
 net.on("MAP", function(t)
-    wantMap = net.dec(t[3])
+    pcall(enemies.reset)
+    setWant(net.dec(t[3]))
     items.reset(false)                 -- items belonged to the old map
     combat.setSpawnPoint(nil)
     if combat.knockedOut then combat.respawn() end
@@ -64,8 +80,9 @@ net.on("DISC", function(t)
     menu.toast("Disconnected: " .. net.dec(t[3]), 8)
     avatars.destroyAll()
     items.reset(true)
+    pcall(enemies.reset)
     combat.reset()
-    wantMap = nil
+    setWant(nil)
 end)
 net.on("DMG", combat.onDamage)
 net.on("STATE", combat.onState)
@@ -137,17 +154,39 @@ local function tick()
     -- The session's map (host's choice, or the last map change) is what everyone should be on.
     if inSession and net.map ~= "" and net.map ~= wantMap then
         if wantMap then items.reset(false) combat.setSpawnPoint(nil) end
-        wantMap = net.map
+        setWant(net.map)
     end
     if inSession and wantMap and os.clock() - lastMapCheck > 2 then
         lastMapCheck = os.clock()
-        if maps.isLoaded(wantMap) then
+        local cur, curEnum = maps.current(), maps.currentEnum()
+        local movedInGame = cur and cur ~= wantMap and curEnum ~= nil and curEnum ~= enumAtIntent and not maps.loading()
+        if movedInGame and net.isHost then
+            -- Host played normally and picked a map in the game's own menu: everyone follows.
+            if os.clock() - followAt > 5 then
+                followAt = os.clock()
+                ue.log("host chose " .. cur .. " in the game; moving the session there")
+                net.send("MAP " .. net.enc(cur))
+            end
+        elseif movedInGame and net.chooseMap then
+            if os.clock() - followAt > 5 then
+                followAt = os.clock()
+                ue.log("chose " .. cur .. " in the game; asking the host to move the session")
+                net.send("MAPREQ " .. net.enc(cur))
+            end
+        elseif maps.isLoaded(wantMap) then
             maps.resetTries()
             if onMapLogged ~= wantMap then
                 onMapLogged = wantMap
                 ue.log(string.format("on session map %s (game MapNames %s, levels [%s])", wantMap, tostring(maps.currentEnum()), table.concat(maps.loadedLevels(), ",")))
             end
-        elseif not maps.loading() then maps.load(wantMap) end
+        elseif not maps.loading() then
+            if movedInGame and os.clock() - revertNoticeAt > 30 then
+                revertNoticeAt = os.clock()
+                menu.toast("The host picks the map in this server. Taking you back to " .. maps.label(wantMap) .. ".", 5)
+            end
+            if movedInGame then enumAtIntent = curEnum maps.resetTries() end   -- one capped attempt per detour
+            maps.load(wantMap)
+        end
     end
 
     -- Players are shown unless we know we're on a different map than the session. If the map can't be
@@ -159,11 +198,13 @@ local function tick()
     end
     step("items")
     items.tick(inSession and sameMap)
+    step("enemies")
+    pcall(enemies.tick, inSession, sameMap)
     step("hud")
     combat.hudTick(me, inSession)
     step("post-hud")
     mma.tick(inSession and sameMap)
-    if not inSession and wasInSession then items.reset(true) combat.reset() mma.reset() end
+    if not inSession and wasInSession then items.reset(true) combat.reset() mma.reset() pcall(enemies.reset) end
     wasInSession = inSession
     if inSession and sameMap then
         for _, rp in pairs(net.remotes) do
@@ -174,7 +215,7 @@ local function tick()
         step("avatars")
         avatars.sync(net.remotes)
         step("detect")
-        if me then combat.detect(me) end
+        if me then combat.detect(me) pcall(enemies.detect, me) end
     elseif next(avatars.list) then
         avatars.destroyAll()
     end
@@ -201,6 +242,8 @@ local function tick()
     if me then menuGesture(me) end
     step("menu")
     menu.tick(me)
+    step("gamemenu")
+    pcall(gamemenu.tick, me)
     step("end")
 end
 

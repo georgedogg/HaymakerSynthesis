@@ -1,12 +1,15 @@
 using System.Diagnostics;
+using System.Numerics;
 
 namespace HaymakerMP.Core;
 
 public enum SessionEventKind { Connected, Rejected, Disconnected, PlayerJoined, PlayerLeft, Damage, PlayerState, MapChange, HitRejected,
-    ObjectAnnounced, ObjectDestroyed, MapRequested, Teleport }
+    ObjectAnnounced, ObjectDestroyed, MapRequested, Teleport,
+    EnemyAnnounced, EnemyState, EnemyDestroyed, EnemyHit }
 
 public sealed record SessionEvent(SessionEventKind Kind, byte PlayerId = 0, string? Text = null, DamageEvent? Damage = null,
-    float Health = 0, Posture Posture = Posture.Standing, HitVerdict Verdict = HitVerdict.Accepted, NetObject? Obj = null, uint ObjId = 0);
+    float Health = 0, Posture Posture = Posture.Standing, HitVerdict Verdict = HitVerdict.Accepted, NetObject? Obj = null, uint ObjId = 0,
+    NetEnemy? Enemy = null, EnemyHitEvent? EnemyHit = null);
 
 public sealed class RemotePlayer
 {
@@ -34,7 +37,12 @@ public sealed class GameSession : IDisposable
     public CombatAuthority? Combat { get; }
     public int PoseSendHz { get; set; } = 40;
     public int ObjSendHz { get; set; } = 20;
-    public const int MaxObjects = 256, MaxObjectsPerPlayer = 64;
+    public int EnemySendHz { get; set; } = 15;
+    public const int MaxEnemies = 64;     // enemies + their attack-preview ghosts
+    public EnemyConfig EnemyCfg { get; } = new();
+    /// <summary>The host's AI enemies (host: announced by the game bridge; client: as the host told us).</summary>
+    public IReadOnlyDictionary<ushort, NetEnemy> Enemies => _enemies;
+    public const int MaxObjects = 1024, MaxObjectsPerPlayer = 64;
     public IReadOnlyDictionary<uint, NetObject> Objects => _objects;
     /// <summary>Host: the MMA rules (null in sandbox mode).</summary>
     public MmaMatch? Match { get; }
@@ -61,6 +69,9 @@ public sealed class GameSession : IDisposable
     readonly Dictionary<uint, ObjState> _outObj = new();          // local authority states waiting to be sent
     readonly List<(ObjState state, byte authority)> _inObj = new(); // received states for the game
     double _lastObjSent;
+    readonly Dictionary<ushort, NetEnemy> _enemies = new();
+    readonly Dictionary<ushort, EnemyPose> _outEnemy = new();     // host: newest pose per enemy waiting to go out
+    double _lastEnemySent;
     double _lastMatchSent = -1e9;
 
     GameSession(ITransport t, bool host, ServerSettings settings, string localName, byte[]? passwordHash)
@@ -141,6 +152,7 @@ public sealed class GameSession : IDisposable
         if (!IsHost || string.IsNullOrWhiteSpace(map)) return;
         Settings.Map = map;
         _objects.Clear(); _outObj.Clear();        // items belong to the map they were in
+        _enemies.Clear(); _outEnemy.Clear();      // so do the enemies; the game bridge announces the new map's
         var w = Protocol.Begin(Msg.MapChange); w.Str(map, 64);
         Broadcast(w, Channel.Reliable);
         _events.Enqueue(new(SessionEventKind.MapChange, Text: map));
@@ -254,6 +266,124 @@ public sealed class GameSession : IDisposable
         }
     }
 
+    // ---------------- AI enemies (host-owned, shown as puppets on clients) ----------------
+
+    /// <summary>Host: a live game enemy exists (or its description changed). Late joiners get it from the table.</summary>
+    public bool AnnounceEnemy(EnemyInfo info)
+    {
+        if (!IsHost || !IsActive) return false;
+        if (!_enemies.TryGetValue(info.Id, out var e))
+        {
+            if (_enemies.Count >= MaxEnemies) return false;
+            _enemies[info.Id] = e = new NetEnemy { Info = info };
+        }
+        else e.Info = info;
+        e.LastUpdateMs = NowMs;
+        var w = Protocol.Begin(Msg.EnemyAnnounce); info.Write(w);
+        Broadcast(w, Channel.Reliable);
+        return true;
+    }
+
+    /// <summary>Host: newest pose of an enemy (coalesced and sent at <see cref="EnemySendHz"/>).</summary>
+    public void PublishEnemyPose(EnemyPose p)
+    {
+        if (!IsHost || !IsActive || !_enemies.TryGetValue(p.Id, out var e)) return;
+        e.Last = p; e.LastUpdateMs = NowMs;
+        _outEnemy[p.Id] = p;
+    }
+
+    /// <summary>Host: enemy health/posture as the game reports it. Sent reliably when it changes.</summary>
+    public void UpdateEnemyState(ushort id, float health, float maxHealth, Posture posture)
+    {
+        if (!IsHost || !IsActive || !_enemies.TryGetValue(id, out var e)) return;
+        if (MathF.Abs(e.Info.Health - health) < 0.25f && e.Info.Posture == posture && MathF.Abs(e.Info.MaxHealth - maxHealth) < 0.25f) return;
+        e.Info.Health = health; e.Info.MaxHealth = maxHealth; e.Info.Posture = posture;
+        var w = Protocol.Begin(Msg.EnemyState); w.U16(id); w.F32(health); w.F32(maxHealth); w.U8((byte)posture);
+        Broadcast(w, Channel.Reliable);
+    }
+
+    /// <summary>Host: the enemy left the game (despawned, body removed).</summary>
+    public void DestroyEnemy(ushort id)
+    {
+        if (!IsHost || !_enemies.Remove(id)) return;
+        _outEnemy.Remove(id);
+        var w = Protocol.Begin(Msg.EnemyDestroy); w.U16(id);
+        Broadcast(w, Channel.Reliable);
+    }
+
+    /// <summary>Client: enemy poses to render now (interpolated ~140 ms behind the host). Host: the poses it published.</summary>
+    public IEnumerable<(NetEnemy enemy, EnemyPose pose)> SampleEnemies()
+    {
+        double now = NowMs;
+        foreach (var e in _enemies.Values)
+        {
+            var p = IsHost ? e.Last : e.Buffer.Sample(now);
+            if (p != null) yield return (e, p);
+        }
+    }
+
+    /// <summary>A punch/weapon strike on a puppet. The host checks it and tells its game to hurt the real enemy.</summary>
+    public void SubmitEnemyHit(ushort enemyId, HitClaim c)
+    {
+        c.ClaimId = ++_claimSeq;
+        c.AttackerTimeMs = (uint)NowMs;
+        if (IsHost) HandleEnemyClaim(0, enemyId, c);
+        else if (IsActive)
+        {
+            var w = Protocol.Begin(Msg.EnemyHit); w.U16(enemyId); c.Write(w);
+            _transport.Send(_hostConn, w.Span, Channel.Reliable);
+        }
+    }
+
+    /// <summary>
+    /// Host: the game saw an enemy's hand/foot reach remote player <paramref name="targetId"/>. Applies and broadcasts
+    /// the damage like a player hit (attacker id <see cref="EnemyConfig.AttackerId"/>).
+    /// </summary>
+    public HitVerdict EnemyStrike(ushort enemyId, byte targetId, Limb limb, Vector3 point, Vector3 velocity)
+    {
+        if (!IsHost || !IsActive) return HitVerdict.UnknownPlayer;
+        if (targetId == LocalId) return HitVerdict.SelfHit;                    // the host's own game handles its own player
+        if (!_enemies.TryGetValue(enemyId, out var en)) return HitVerdict.UnknownEnemy;
+        var (verdict, evt) = EnemyCombat.EvaluateStrike(Combat!, EnemyCfg, en, targetId, limb, point, velocity, NowMs);
+        if (evt == null) return verdict;
+        if (_players.TryGetValue(targetId, out var tp))
+        { tp.Health = evt.NewHealth; tp.Posture = Combat!.Players[targetId].Posture; tp.Deaths = Combat.Players[targetId].Deaths; }
+        var w = Protocol.Begin(Msg.Damage); evt.Write(w);
+        Broadcast(w, Channel.Reliable);
+        _events.Enqueue(new(SessionEventKind.Damage, evt.TargetId, Damage: evt));
+        if (Match != null && evt.KnockedOut) { var a = new MatchActions(); Match.OnKnockout(EnemyConfig.AttackerId, targetId, NowMs, a); ApplyMatch(a, NowMs); }
+        return HitVerdict.Accepted;
+    }
+
+    void HandleEnemyClaim(byte attacker, ushort enemyId, HitClaim c)
+    {
+        if (!_enemies.TryGetValue(enemyId, out var en))
+        {
+            if (attacker == LocalId) _events.Enqueue(new(SessionEventKind.HitRejected, 0, "UnknownEnemy", Verdict: HitVerdict.UnknownEnemy));
+            return;
+        }
+        var (verdict, evt) = EnemyCombat.EvaluateHit(Combat!, EnemyCfg, attacker, c, en, NowMs);
+        if (evt == null)
+        {
+            if (attacker == LocalId) _events.Enqueue(new(SessionEventKind.HitRejected, 0, verdict.ToString(), Verdict: verdict));
+            return;
+        }
+        _events.Enqueue(new(SessionEventKind.EnemyHit, attacker, Enemy: en, EnemyHit: evt));
+    }
+
+    void FlushEnemyPoses(double now)
+    {
+        if (_outEnemy.Count == 0 || now - _lastEnemySent < 1000.0 / EnemySendHz) return;
+        _lastEnemySent = now;
+        foreach (var p in _outEnemy.Values)
+        {
+            p.TimeMs = (uint)now;                                                // stamp at send time
+            var w = Protocol.Begin(Msg.EnemyPose); p.Write(w);
+            Broadcast(w, Channel.Unreliable);
+        }
+        _outEnemy.Clear();
+    }
+
     // ---------------- pump ----------------
 
     public void Update()
@@ -301,6 +431,8 @@ public sealed class GameSession : IDisposable
             SendObjStates(_outObj.Values, LocalId, except: -1);
             _outObj.Clear();
         }
+
+        if (IsHost && IsActive) FlushEnemyPoses(now);
 
         if (IsHost)
         {
@@ -376,6 +508,12 @@ public sealed class GameSession : IDisposable
             case Msg.HitClaim:
                 HandleClaim(id, HitClaim.Read(ref r));
                 break;
+            case Msg.EnemyHit:
+            {
+                ushort eid = r.U16();
+                HandleEnemyClaim(id, eid, HitClaim.Read(ref r));
+                break;
+            }
             case Msg.MapRequest:
             {
                 var map = r.Str();
@@ -456,6 +594,14 @@ public sealed class GameSession : IDisposable
         {
             var oa = Protocol.Begin(Msg.ObjAnnounce); o.WriteAnnounce(oa);
             _transport.Send(conn, oa.Span, Channel.Reliable);
+        }
+
+        // ... and the enemies already fighting, where they are now.
+        foreach (var en in _enemies.Values)
+        {
+            var ea = Protocol.Begin(Msg.EnemyAnnounce); en.Info.Write(ea);
+            _transport.Send(conn, ea.Span, Channel.Reliable);
+            if (en.Last != null) { var ep = Protocol.Begin(Msg.EnemyPose); en.Last.Write(ep); _transport.Send(conn, ep.Span, Channel.Reliable); }
         }
 
         var j = Protocol.Begin(Msg.PlayerJoined); j.U8(id); j.Str(name, 64);
@@ -581,8 +727,45 @@ public sealed class GameSession : IDisposable
             case Msg.MapChange:
             {
                 Settings.Map = r.Str();
-                _objects.Clear(); _outObj.Clear();
+                _objects.Clear(); _outObj.Clear(); _enemies.Clear();
                 _events.Enqueue(new(SessionEventKind.MapChange, Text: Settings.Map));
+                break;
+            }
+            case Msg.EnemyAnnounce:
+            {
+                var info = EnemyInfo.Read(ref r);
+                if (!_enemies.TryGetValue(info.Id, out var e))
+                {
+                    if (_enemies.Count >= MaxEnemies) break;
+                    _enemies[info.Id] = e = new NetEnemy { Info = info };
+                }
+                else e.Info = info;
+                e.LastUpdateMs = NowMs;
+                _events.Enqueue(new(SessionEventKind.EnemyAnnounced, Enemy: e));
+                break;
+            }
+            case Msg.EnemyPose:
+            {
+                var p = EnemyPose.Read(ref r);
+                if (!_enemies.TryGetValue(p.Id, out var e)) break;
+                e.Last = p; e.LastUpdateMs = NowMs;
+                e.Buffer.Add(p, NowMs);
+                break;
+            }
+            case Msg.EnemyState:
+            {
+                ushort eid = r.U16(); float hp = r.F32(), max = r.F32(); var post = (Posture)Math.Min(r.U8(), (byte)4);
+                if (!_enemies.TryGetValue(eid, out var e)) break;
+                if (float.IsFinite(hp)) e.Info.Health = hp;
+                if (float.IsFinite(max) && max > 0) e.Info.MaxHealth = max;
+                e.Info.Posture = post;
+                _events.Enqueue(new(SessionEventKind.EnemyState, Enemy: e, Health: e.Info.Health, Posture: post));
+                break;
+            }
+            case Msg.EnemyDestroy:
+            {
+                ushort eid = r.U16();
+                if (_enemies.Remove(eid)) _events.Enqueue(new(SessionEventKind.EnemyDestroyed, ObjId: eid));
                 break;
             }
             case Msg.ObjAnnounce:

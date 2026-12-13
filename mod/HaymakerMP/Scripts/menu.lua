@@ -24,8 +24,8 @@ local CHAR_W = 0.7           -- rough glyph width in px per font-size unit
 local LINE_H = 1.65          -- rough line height in px per font-size unit
 
 -- Poking: hand position relative to the panel plane (cm, positive = player's side).
-local ARM_DIST = 16          -- hand must come from at least this far in front...
-local TOUCH_DIST = 8         -- ...and reach this close (hand origin is behind the fingertips)
+local ARM_DIST = 12          -- hand must come from at least this far in front...
+local TOUCH_DIST = 10        -- ...and reach this close (hand origin is behind the fingertips)
 local BEHIND_DIST = -12      -- pushes from further behind the panel than this are ignored
 local CLICK_GAP = 0.3        -- s between any two clicks (poke + laser double-fire, page changes)
 local OPEN_GRACE = 0.6       -- s after opening before pokes count
@@ -625,6 +625,23 @@ function M.openAt(head, yaw)
     kb = nil
 end
 
+-- Open (or re-anchor) the menu on a given page, in front of `head`/`yaw` (used by gamemenu.lua when the
+-- player presses our entry inside the game's own menu). page: main | host | browser | direct | scores | map.
+function M.openPage(p, head, yaw)
+    if not M.open or not frame then
+        if not head then return end
+        M.openAt(head, yaw)
+    elseif head then
+        frame = makeFrame(head, tonumber(yaw) or 0, DIST, DROP)
+        hands = {}
+        openedAt = os.clock()
+    end
+    kb = nil
+    if p == "browser" then net.send("REFRESH") browser.page = 1 end
+    if p == "map" then mapPick = mapIndex(net.map) or 1 end
+    page, dirty = p or "main", true
+end
+
 function M.close()
     M.open = false
     kb = nil
@@ -634,6 +651,25 @@ end
 
 function M.toggle(head, yaw)
     if M.open then M.close() else M.openAt(head, yaw) end
+end
+
+-- The game's hand laser (BP_PlayerPointer) is normally attached only while the player is next to one of the game's
+-- own menus (pawn "Check proximity to menu" timer). While our panel is open make sure the pointers are attached
+-- so the trigger also works; poking with a hand works regardless. All pcall-protected, throttled.
+local lastPtr, ptrLogged = 0, false
+local function ensurePointers()
+    if os.clock() - lastPtr < 1.5 then return end
+    lastPtr = os.clock()
+    pcall(function()
+        local pawn = ue.pawn()
+        if not pawn then return end
+        local has = true
+        local ok, v = pcall(function() return pawn["Has pointers"] end)
+        if ok and v ~= nil then has = v and true or false end
+        if has then return end
+        pawn["Attach Detach hand pointers"](pawn, true)
+        if not ptrLogged then ptrLogged = true ue.log("menu: attached game hand pointers") end
+    end)
 end
 
 -- While the menu is closed, toasts float low in front of the player so session messages aren't lost.
@@ -671,6 +707,7 @@ function M.tick(me)
     if dynamicPage() and os.clock() - lastRender > 1.0 then dirty = true end
     if dirty or os.clock() - lastRender > 3.0 then dirty = false render() end
     if me then poke(1, me.lhand) poke(2, me.rhand) end
+    ensurePointers()
 end
 
 -- Laser-pointer clicks through the game's own button handling.

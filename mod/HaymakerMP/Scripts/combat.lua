@@ -136,6 +136,7 @@ end
 
 local function nameOf(id)
     if id == net.localId then return "You" end
+    if id == 255 then return "An enemy" end
     local s = net.scores[id]
     if s then return s.name end
     local rp = net.remotes[id]

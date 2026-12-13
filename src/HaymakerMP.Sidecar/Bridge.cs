@@ -70,4 +70,44 @@ public static class Bridge
         V(p.LeftHandVelocity); V(p.RightHandVelocity);
         sb.Append(' ').Append((int)p.Flags);
     }
+
+    /// <summary>
+    /// Enemy pose line body (after the "EP id" / "EN id" prefix): posture, root xyz, root quat xyzw, bone count,
+    /// then per bone: index, xyz, quat xyzw. Positions are world cm.
+    /// </summary>
+    public static EnemyPose ParseEnemyPose(ushort id, string[] t, int at)
+    {
+        int i = at;
+        float N() => PF(t[i++]);
+        var p = new EnemyPose { Id = id, Posture = (Posture)Math.Clamp(PI(t[i++]), 0, 4) };
+        p.Root = new Vector3(N(), N(), N());
+        p.RootRot = Quat(N(), N(), N(), N());
+        int n = Math.Clamp(PI(t[i++]), 0, EnemyPose.MaxBones);
+        if (t.Length < i + n * 8) throw new FormatException("short enemy pose");
+        for (int k = 0; k < n; k++)
+        {
+            byte bid = (byte)Math.Clamp(PI(t[i++]), 0, 255);
+            var pos = new Vector3(N(), N(), N());
+            p.Bones.Add(new BoneSample(bid, pos, Quat(N(), N(), N(), N())));
+        }
+        return p;
+    }
+
+    static Quaternion Quat(float x, float y, float z, float w)
+    {
+        var q = new Quaternion(x, y, z, w);
+        return q.LengthSquared() > 1e-6f ? Quaternion.Normalize(q) : Quaternion.Identity;
+    }
+
+    public static void AppendEnemyPose(StringBuilder sb, EnemyPose p)
+    {
+        sb.Append(' ').Append((int)p.Posture)
+          .Append(' ').Append(F(p.Root.X)).Append(' ').Append(F(p.Root.Y)).Append(' ').Append(F(p.Root.Z))
+          .Append(' ').Append(F(p.RootRot.X)).Append(' ').Append(F(p.RootRot.Y)).Append(' ').Append(F(p.RootRot.Z)).Append(' ').Append(F(p.RootRot.W))
+          .Append(' ').Append(p.Bones.Count);
+        foreach (var b in p.Bones)
+            sb.Append(' ').Append(b.BoneId)
+              .Append(' ').Append(F(b.Position.X)).Append(' ').Append(F(b.Position.Y)).Append(' ').Append(F(b.Position.Z))
+              .Append(' ').Append(F(b.Rotation.X)).Append(' ').Append(F(b.Rotation.Y)).Append(' ').Append(F(b.Rotation.Z)).Append(' ').Append(F(b.Rotation.W));
+    }
 }

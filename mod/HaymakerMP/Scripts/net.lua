@@ -102,6 +102,8 @@ local function handleLine(t)
         M.gameMode = tonumber(t[13]) or 0
         M.visibility = tonumber(t[14]) or 0
         M.aiFighters = t[15] == "1"
+    elseif k == "EN" then
+        if M.onEnemy then pcall(M.onEnemy, t) end
     elseif k == "MT" then
         local q, wins = {}, {}
         for id in dec(t[11] or "%"):gmatch("%d+") do q[#q + 1] = tonumber(id) end

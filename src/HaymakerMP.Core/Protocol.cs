@@ -7,7 +7,7 @@ namespace HaymakerMP.Core;
 public static class ModInfo
 {
     /// <summary>Bump on any wire-format change. Clients with a different value are rejected with a clear message.</summary>
-    public const string Version = "0.3.1";
+    public const string Version = "0.4.0";
     public const int MaxPlayersHardLimit = 8;
 }
 
@@ -19,6 +19,8 @@ public enum Msg : byte
     MapChange = 30, Settings = 31, MapRequest = 32, Match = 33, Teleport = 34,
     GrabRequest = 40, GrabState = 41,
     ObjAnnounce = 50, ObjState = 51, ObjDestroy = 52,
+    /// <summary>Host-owned AI enemies (see Enemies.cs). Older peers ignore these ids, so no version bump.</summary>
+    EnemyAnnounce = 60, EnemyPose = 61, EnemyState = 62, EnemyDestroy = 63, EnemyHit = 64,
 }
 
 public enum Limb : byte { LeftHand = 0, RightHand = 1, LeftFoot = 2, RightFoot = 3, Knee = 4, Weapon = 5 }

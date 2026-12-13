@@ -45,6 +45,8 @@ public sealed class MpService : IDisposable
     bool _wantFriends;
     string _joinAddress = "";
     double _lastPresence = -1e9;
+    readonly Dictionary<ushort, double> _enemyOutAt = new();
+    readonly Dictionary<ushort, EnemyPose> _enemyOutPose = new();
     LanDiscovery? _lanHost;
     GameSession? _session;
     string _state = "idle";
@@ -139,6 +141,28 @@ public sealed class MpService : IDisposable
             }
             case SessionEventKind.ObjectDestroyed:
                 _events.Enqueue($"E OBJDEL {e.ObjId}"); break;
+            case SessionEventKind.EnemyAnnounced:
+            {
+                var i = e.Enemy!.Info;
+                _events.Enqueue($"E ENEMY {i.Id} {Enc(i.Class)} {Enc(i.Body)} {Enc(i.Head)} {Enc(i.Hair)} {Enc(i.Mats)} {i.Team} {F(i.Scale)} " +
+                    $"{F(i.MaxHealth)} {F(i.Health)} {(int)i.Posture} {i.Kind}");
+                break;
+            }
+            case SessionEventKind.EnemyState:
+            {
+                var i = e.Enemy!.Info;
+                _events.Enqueue($"E ENEMYST {i.Id} {F(i.Health)} {F(i.MaxHealth)} {(int)i.Posture}");
+                break;
+            }
+            case SessionEventKind.EnemyDestroyed:
+                _events.Enqueue($"E ENEMYDEL {e.ObjId}"); break;
+            case SessionEventKind.EnemyHit:
+            {
+                var h = e.EnemyHit!;
+                _events.Enqueue($"E EHIT {h.EnemyId} {h.AttackerId} {F(h.Damage)} {(int)h.Limb} {(int)h.Zone} {h.Bone} " +
+                    $"{F(h.ImpactPoint.X)} {F(h.ImpactPoint.Y)} {F(h.ImpactPoint.Z)} {F(h.Impulse.X)} {F(h.Impulse.Y)} {F(h.Impulse.Z)} {F(h.StunSeconds)}");
+                break;
+            }
             case SessionEventKind.MapRequested:
                 _events.Enqueue($"E MAPREQ {e.PlayerId} {Enc(e.Text)}"); break;
             case SessionEventKind.Teleport:
@@ -157,6 +181,7 @@ public sealed class MpService : IDisposable
         _steamDir?.Unpublish();
         _friends?.LeaveJoinedLobby();
         _state = "idle"; _status = why;
+        _enemyOutAt.Clear(); _enemyOutPose.Clear();
         _lastPresence = -1e9;
     }
 
@@ -263,6 +288,45 @@ public sealed class MpService : IDisposable
                 return false;
             case "OD":
                 _session?.DestroyObject(uint.Parse(t[1])); return false;
+            // ---- AI enemies. Host game -> sidecar: EA announce, EP pose, ES state, ED despawn, EH enemy struck a remote player.
+            //      Client game -> sidecar: EC claim that a limb/weapon hit an enemy puppet.
+            case "EA":
+                // EA id class body head hair mats team scale maxHealth health posture [kind]
+                _session?.AnnounceEnemy(new EnemyInfo
+                {
+                    Id = (ushort)PI(t[1]), Class = Dec(t[2]), Body = Dec(t[3]), Head = Dec(t[4]), Hair = Dec(t[5]), Mats = Dec(t[6]),
+                    Team = (byte)Math.Clamp(PI(t[7]), 0, 255), Scale = PF(t[8]), MaxHealth = PF(t[9]), Health = PF(t[10]),
+                    Posture = (Posture)Math.Clamp(PI(t[11]), 0, 4), Kind = (byte)Math.Clamp(t.Length > 12 ? PI(t[12]) : 0, 0, 1),
+                });
+                return false;
+            case "EP":
+                // EP id posture rootXYZ rootQuatXYZW boneCount { boneIndex xyz quatXYZW }*
+                _session?.PublishEnemyPose(ParseEnemyPose((ushort)PI(t[1]), t, 2));
+                return false;
+            case "ES":
+                _session?.UpdateEnemyState((ushort)PI(t[1]), PF(t[2]), PF(t[3]), (Posture)Math.Clamp(PI(t[4]), 0, 4));
+                return false;
+            case "ED":
+                _session?.DestroyEnemy((ushort)PI(t[1])); return false;
+            case "EH":
+            {
+                // EH enemy target limb px py pz vx vy vz
+                if (_session == null) return false;
+                var v = _session.EnemyStrike((ushort)PI(t[1]), (byte)PI(t[2]), (Limb)PI(t[3]),
+                    new(PF(t[4]), PF(t[5]), PF(t[6])), new(PF(t[7]), PF(t[8]), PF(t[9])));
+                if (v != HitVerdict.Accepted && v != HitVerdict.Cooldown) Log.Write($"enemy strike not accepted: {v}");
+                return false;
+            }
+            case "EC":
+                // EC enemy limb zone px py pz vx vy vz targetTimeMs mass
+                if (_session == null) return false;
+                _session.SubmitEnemyHit((ushort)PI(t[1]), new HitClaim
+                {
+                    Limb = (Limb)PI(t[2]), Zone = (HitZone)PI(t[3]),
+                    ImpactPoint = new(PF(t[4]), PF(t[5]), PF(t[6])), ImpactVelocity = new(PF(t[7]), PF(t[8]), PF(t[9])),
+                    TargetTimeMs = (uint)PI(t[10]), WeaponMass = t.Length > 11 ? PF(t[11]) : 0,
+                });
+                return false;
             case "RESPAWN":
                 // Host-only debug/admin: force everyone to respawn handled by combat authority on death timer.
                 return false;
@@ -406,6 +470,17 @@ public sealed class MpService : IDisposable
                 sb.Append("K ").Append(p.Id).Append(' ').Append(p.Kills).Append(' ').Append(p.Deaths).Append(' ').Append(Enc(p.Name)).Append('\n');
             foreach (var (st, auth) in s.DrainObjectStates())
                 sb.Append("O ").Append(st.Id).Append(' ').Append(auth).Append(' ').Append(ObjLine(st)).Append('\n');
+            // Clients get the host's enemies as interpolated pose lines, capped at ~25 per second per enemy.
+            if (!s.IsHost)
+                foreach (var (en, pose) in s.SampleEnemies())
+                {
+                    if (_enemyOutAt.TryGetValue(en.Id, out var at) && Now - at < 40) continue;
+                    if (_enemyOutPose.TryGetValue(en.Id, out var prev) && ReferenceEquals(prev, pose)) continue;   // held, nothing new
+                    _enemyOutAt[en.Id] = Now; _enemyOutPose[en.Id] = pose;
+                    sb.Append("EN ").Append(en.Id);
+                    AppendEnemyPose(sb, pose);
+                    sb.Append('\n');
+                }
         }
         while (_events.TryDequeue(out var e)) sb.Append(e).Append('\n');
         if (wantList)

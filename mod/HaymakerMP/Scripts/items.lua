@@ -9,6 +9,11 @@
 --     matched through their spawner ("World:Spawner>ClassPath"), since every client's spawner makes its own.
 --   * The player holding, throwing or spawning an item controls it and streams its transform; everyone
 --     else moves their copy kinematically to follow, then hands it back to local physics at rest.
+--   * Anything a hand grabs (hand.GrabbedComponent's owner, not only SimpleWeaponBase items) is shared the
+--     same way. worldsync.lua scans the level for physics props / windows, hands moving ones to
+--     trackLevel() here, and reports broken/destroyed ones through reportDestroyed(): a destroyed
+--     level object is an ordinary OA/OS record with the Destroyed flag bit (4), so the sidecar keeps it
+--     and replays it to late joiners with no protocol change.
 local ue = require("ue")
 local net = require("net")
 local maps = require("maps")
@@ -21,6 +26,10 @@ local MENU_FNS = {
     "/Game/BPW_Arena_Scoreboard.BPW_Arena_Scoreboard_C:Weapon Icon clicked",
 }
 local SEND_INTERVAL = 1 / 30
+local LEVEL_INTERVAL = 1 / 15      -- map objects that are merely moving (not held) stream at this rate
+local LEVEL_BUDGET = 8             -- max map-object state lines per send round
+local MAX_LEVEL = 150              -- tracked map objects (the sidecar caps all objects at 256)
+local FLAG_HELD, FLAG_REST, FLAG_DESTROYED = 1, 2, 4
 local REST_SPEED = 4           -- cm/s below which a released item counts as settled
 local REST_TIME = 0.6          -- s of stillness before the controller lets go
 local STALE = 1.5              -- s without updates before a followed item returns to local physics
@@ -57,6 +66,18 @@ local lastLoadingAt = -1e9
 local readySince = nil
 local lastTick = nil
 local errCount = 0
+local ws, wsTried
+local function worldsync()      -- loaded lazily (it requires this module); no main.lua wiring needed
+    if not wsTried then
+        wsTried = true
+        local ok, m = pcall(require, "worldsync")
+        if ok then ws = m else ue.log("worldsync unavailable: " .. tostring(m)) end
+    end
+    return ws
+end
+local noAdopt = {}             -- grabbed actors that can't be shared, until os.clock()
+M.gone = {}                    -- level object ids already destroyed (either side)
+M.destroyHook = function(a) ue.destroy(a) end   -- worldsync swaps in glass-aware breaking
 
 local function logErr(what, err)
     errCount = errCount + 1
@@ -111,7 +132,8 @@ end
 
 local function worldName(a)
     local ok, n = pcall(function() return a:GetOuter():GetOuter():GetFName():ToString() end)
-    return ok and n or "?"
+    if not (ok and n) then return "?" end
+    return (n:gsub("_LevelInstance_%d+$", ""))      -- same on every machine however often maps were loaded
 end
 
 local function persistentName()
@@ -214,6 +236,27 @@ local function release(e, f)
     end
 end
 
+local pawnClass, handClass
+local function isPawnOrHand(a)
+    pawnClass = pawnClass or ue.find("/Script/Engine.Pawn", false)
+    handClass = handClass or ue.find("/Script/Haymaker.VRHandBase", false)
+    local ok, r = pcall(function()
+        return (pawnClass and a:IsA(pawnClass)) or (handClass and a:IsA(handClass))
+    end)
+    return not ok or r == true      -- unknown: treat as unshareable
+end
+
+-- The actor a hand is holding: the physics hand's "Grabbed Actor" (weapons/props it picked up) or, for any
+-- other grab, the owner of BP_VRHand's GrabbedComponent. Enemies/bodies (pawns) and hands are never shared here.
+local function grabbedActor(hand)
+    local a = hand["Grabbed Actor"]
+    if not ue.valid(a) then
+        local c = hand.GrabbedComponent
+        if ue.valid(c) then a = c:GetOwner() end
+    end
+    if ue.valid(a) and not isPawnOrHand(a) then return a end
+end
+
 local function heldActors()
     local held = {}
     local pawn = ue.pawn()
@@ -222,8 +265,8 @@ local function heldActors()
         pcall(function()
             local hand = pawn[h]
             if ue.valid(hand) then
-                local a = hand["Grabbed Actor"]
-                if ue.valid(a) then
+                local a = grabbedActor(hand)
+                if a then
                     local k = key(a)
                     if k then held[k] = a end
                 end
@@ -257,7 +300,7 @@ local function announce(e, held)
 end
 
 -- Start syncing an item this player just spawned (spawnedHere) or picked up. We control it from here.
-local function adopt(a, spawnedHere)
+local function adopt(a, spawnedHere, notHeld)
     local k = key(a)
     if not k then return nil end
     local e = M.byActor[k]
@@ -278,7 +321,7 @@ local function adopt(a, spawnedHere)
         kind = 1
     else
         ref = classPath(a)
-        if not ref then return nil end
+        if not ref or not ref:find("^/Game/") then return nil end    -- only blueprint props can be respawned remotely
         kind, id = 0, newId()
     end
     if kind == 1 then
@@ -288,7 +331,7 @@ local function adopt(a, spawnedHere)
     e = register(id, a, kind, ref, net.localId)
     e.mine = kind == 0
     e.localAuth = true                                        -- stream it until it settles
-    announce(e, not spawnedHere)
+    announce(e, not spawnedHere and not notHeld)
     return e
 end
 
@@ -342,6 +385,18 @@ end
 -- Create (or find) the local copy of an announced item. Returns true when done (created or given up).
 local function create(w, now)
     local a, proxy
+    if w.destroyed then
+        -- Broken/removed on another machine: do the same to our copy of the map object once it exists here.
+        a = findLevelActor(w.ref)
+        if ue.valid(a) then
+            local k = key(a)
+            local other = k and M.byActor[k]
+            if other then unregister(other) end
+            pcall(M.destroyHook, a, w.p)
+            return true
+        end
+        return now - w.since > WAIT_LEVEL                      -- not there (already gone): give up quietly
+    end
     if w.kind == 1 then
         if w.ref:find(">", 1, true) then
             local cls
@@ -387,8 +442,9 @@ local function parseState(t, i)
         p = ue.vec(n[0], n[1], n[2]),
         rot = ue.quat2rot(n[3], n[4], n[5], n[6]),
         v = ue.vec(n[7], n[8], n[9]),
-        held = flags & 1 ~= 0,
-        rest = flags & 2 ~= 0,
+        held = flags & FLAG_HELD ~= 0,
+        rest = flags & FLAG_REST ~= 0,
+        destroyed = flags & FLAG_DESTROYED ~= 0,
     }
 end
 
@@ -439,9 +495,73 @@ function M.reset(keepMine)
         elseif ue.valid(e.actor) and e.physOff then e.follow = nil setPhysics(e, true) end
         unregister(e)
     end
-    pending, waiting = {}, {}
+    pending, waiting, noAdopt = {}, {}, {}
+    M.gone = {}
     readySince = nil
+    local w = worldsync()
+    if w then pcall(w.reset) end
 end
+
+-- A map object was destroyed/broken on another machine (Destroyed flag): do the same here.
+local function remoteDestroyed(id, kind, ref, s, creator, now)
+    if kind ~= 1 or M.gone[id] then return end
+    M.gone[id] = true
+    local e = M.byId[id]
+    if e then
+        unregister(e)
+        if ue.valid(e.actor) then pcall(M.destroyHook, e.actor, s.p) end
+        waiting[id] = nil
+        return
+    end
+    waiting[id] = { id = id, creator = creator, kind = 1, ref = ref, p = s.p, rot = s.rot, v = s.v,
+                    rest = true, at = now, since = now, destroyed = true }
+end
+
+-- Start streaming a map-placed actor that is moving here (called by worldsync). Returns the entry.
+function M.trackLevel(a)
+    if not inSession() or not ue.valid(a) then return nil end
+    local k = key(a)
+    if not k then return nil end
+    local e = M.byActor[k]
+    if e then return e end
+    if noAdopt[k] and os.clock() < noAdopt[k] then return nil end
+    local n = 0
+    for _, x in pairs(M.byId) do if x.kind == 1 then n = n + 1 end end
+    if n >= MAX_LEVEL then return nil end
+    local ok, r = pcall(adopt, a, false, true)
+    if not ok then logErr("trackLevel", r) r = nil end
+    if not r then noAdopt[k] = os.clock() + 10 end
+    return r
+end
+
+-- We moved a tracked map object that was at rest here: take control again and stream it.
+function M.claim(e)
+    if e.follow then e.follow = nil setPhysics(e, true) end
+    e.localAuth = true
+    e.still = 0
+    e.lastSent = 0
+end
+
+-- A map object was destroyed/broken here. Everyone else destroys their copy; late joiners learn it from the
+-- sidecar's record (the Destroyed flag rides in the ordinary state flags).
+function M.reportDestroyed(ref, p, rot)
+    local id = levelId(ref)
+    if M.gone[id] then return end
+    M.gone[id] = true
+    local e = M.byId[id]
+    if e then unregister(e) end
+    if not inSession() then return end
+    local qx, qy, qz, qw = ue.rot2quat(rot or { Pitch = 0, Yaw = 0, Roll = 0 })
+    net.send(string.format("OA %d 1 %s %s", id, net.enc(ref),
+        stateArgs(p, { qx, qy, qz, qw }, ue.vec(0, 0, 0), FLAG_REST | FLAG_DESTROYED)))
+end
+
+function M.refOf(a)
+    local n, w = shortName(a), worldName(a)
+    if n and w ~= "?" then return w .. ":" .. n end
+end
+
+M.isPlacedInMap, M.keyOf, M.shortName, M.worldName, M.classPath = placedInMap, key, shortName, worldName, classPath
 
 -- E OBJ id creator kind ref authority <state>
 function M.onAnnounce(t)
@@ -450,6 +570,8 @@ function M.onAnnounce(t)
     local s = parseState(t, 8)
     if not (id and kind and ref and ref ~= "" and s) then return end
     local now = os.clock()
+    if s.destroyed then remoteDestroyed(id, kind, ref, s, creator, now) return end
+    if M.gone[id] then return end
     local e = M.byId[id]
     if e and ue.valid(e.actor) then
         -- Someone else took an item we already track (e.g. a map item we both touched).
@@ -482,7 +604,13 @@ function M.onState(t)
     local s = id and parseState(t, 4)
     if not s then return end
     local now = os.clock()
+    if M.gone[id] then return end
     local w = waiting[id]
+    if s.destroyed then
+        if w then waiting[id] = nil remoteDestroyed(id, w.kind, w.ref, s, w.creator, now)
+        elseif M.byId[id] then remoteDestroyed(id, 1, M.byId[id].ref, s, nil, now) end
+        return
+    end
     if w then
         w.p, w.rot, w.v, w.rest, w.at = s.p, s.rot, s.v, s.rest, now
         w.dormant = false                                      -- a lost copy is wanted again
@@ -542,7 +670,7 @@ local function considerNew(p, now)
     adopt(a, true)
 end
 
-local function updateEntry(id, e, now, dt, doSend, held)
+local function updateEntry(id, e, now, dt, doSend, held, ctx)
     if not ue.valid(e.actor) then
         unregister(e)
         if e.kind == 0 and (e.mine or e.localAuth) then
@@ -558,6 +686,12 @@ local function updateEntry(id, e, now, dt, doSend, held)
     end
     if e.localAuth then
         e.heldHere = held[e.key] ~= nil
+        if doSend and e.kind == 1 and not e.heldHere then
+            -- Map objects that are merely rolling around: ~15 Hz each, and a cap per round.
+            if e.lastSent > 0 and now - e.lastSent < LEVEL_INTERVAL then doSend = false
+            elseif ctx.levelBudget <= 0 then doSend = false
+            else ctx.levelBudget = ctx.levelBudget - 1 end
+        end
         if doSend then
             local p, q, v = readState(e.actor)
             local speed = math.sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z)
@@ -599,7 +733,13 @@ function M.tick(active)
     lastTick = now
     if maps.loading() then lastLoadingAt = now end
     if now >= nextHookTry then pcall(tryMenuHooks, now) end
-    if not inSession() or not active then pending = {} readySince = nil return end
+    if not inSession() or not active then
+        pending = {} readySince = nil
+        M.gone = {}
+        local w = worldsync()
+        if w then pcall(w.reset) end
+        return
+    end
     readySince = readySince or now
 
     -- Items this player spawned with the game's menu are shared.
@@ -634,9 +774,10 @@ function M.tick(active)
     local held = heldActors()
     for k, a in pairs(held) do
         local e = M.byActor[k]
-        if not e and isItem(a) then
-            local ok, r = pcall(adopt, a, false)
+        if not e and not (noAdopt[k] and now < noAdopt[k]) then
+            local ok, r = pcall(adopt, a, false)         -- weapons, spawned props and map props alike
             if ok then e = r else logErr("adopt", r) end
+            if not e then noAdopt[k] = now + 5 end
         end
         if e then
             e.localAuth = true
@@ -647,9 +788,16 @@ function M.tick(active)
 
     local doSend = now - lastSend >= SEND_INTERVAL
     if doSend then lastSend = now end
+    local ctx = { levelBudget = LEVEL_BUDGET }
     for id, e in pairs(M.byId) do
-        local ok, err = pcall(updateEntry, id, e, now, dt, doSend, held)
+        local ok, err = pcall(updateEntry, id, e, now, dt, doSend, held, ctx)
         if not ok then logErr("update", err) end
+    end
+
+    local ws = worldsync()
+    if ws then
+        local ok, err = pcall(ws.tick, now, dt)
+        if not ok then logErr("worldsync", err) end
     end
 end
 

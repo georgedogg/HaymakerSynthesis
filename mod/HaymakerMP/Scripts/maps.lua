@@ -41,6 +41,14 @@ function M.label(id) return (M.byId[id] and M.byId[id].label) or id or "?" end
 -- Names of streamed levels that are loaded and visible right now.
 function M.loadedLevels()
     local out = {}
+    -- The game streams the playable map through BP_GameInstance "streaming level" (LevelStreamingDynamic).
+    pcall(function()
+        local sl = ue.gi()["streaming level"]
+        if ue.valid(sl) and sl:IsLevelLoaded() then
+            local name = sl:GetWorldAssetPackageName():ToString():match("([^/]+)$")
+            if name then out[#out + 1] = (name:gsub("_LevelInstance_%d+$", "")) end
+        end
+    end)
     local w = ue.world()
     if not ue.valid(w) then return out end
     pcall(function()

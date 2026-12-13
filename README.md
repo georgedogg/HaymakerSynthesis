@@ -4,7 +4,7 @@ An unofficial mod that adds **player-hosted online multiplayer** to [Haymaker](h
 on Steam. One player hosts from inside the game; friends join from an in-VR server browser and fight each other with
 their real fists and the game's weapons.
 
-**[⬇ Download the installer (latest release)](https://github.com/geofoidslayer/HaymakerSynthesis/releases/latest)**
+**[⬇ Download the installer (latest release)](https://github.com/georgedogg/HaymakerSynthesis/releases/latest)**
 
 ## Features
 
@@ -26,7 +26,7 @@ their real fists and the game's weapons.
 ## Install
 
 1. Close Haymaker.
-2. Download **HaymakerMP-Setup.exe** from [Releases](https://github.com/geofoidslayer/HaymakerSynthesis/releases/latest)
+2. Download **HaymakerMP-Setup.exe** from [Releases](https://github.com/georgedogg/HaymakerSynthesis/releases/latest)
    and run it. Accept the admin prompt (Steam's library is usually under Program Files).
 3. It finds the game automatically; if not, click **Browse** and pick the folder that contains `Haymaker\Binaries`.
 4. Click **Install**, then start Haymaker from Steam.
@@ -62,7 +62,7 @@ in VR**. What has been verified:
 
 Not yet verified: joining as an actual Steam friend / invites (needs two Steam accounts), and everything you only see
 with a headset on (your own hit effects, wrist HUD, knock-out screen, MMA banners and corner moves). Please report
-what works and what doesn't in [Issues](https://github.com/geofoidslayer/HaymakerSynthesis/issues).
+what works and what doesn't in [Issues](https://github.com/georgedogg/HaymakerSynthesis/issues).
 
 Known limitations: other players are drawn as simple shapes (not character models); kicks aren't detected; bots,
 gunshots and explosions aren't networked; no host migration (the session ends if the host leaves).

@@ -133,6 +133,7 @@ local VALIDATE_AFTER, VALIDATE_TOL, VALIDATE_GIVEUP = 20, 25, 90
 
 local ZERO_ROT = { Pitch = 0, Yaw = 0, Roll = 0 }
 local skelFailed, skelFailLogged = false, false
+local skelCreateFails = 0
 local meshObj, meshName          -- cached chosen mesh (a UObject) and its label
 
 local function finite(x) return type(x) == "number" and x == x and x ~= math.huge and x ~= -math.huge end
@@ -194,6 +195,10 @@ local function xform(loc, q)
     return { Rotation = { X = q[1], Y = q[2], Z = q[3], W = q[4] },
              Translation = { X = loc[1], Y = loc[2], Z = loc[3] }, Scale3D = { X = 1, Y = 1, Z = 1 } }
 end
+-- Bone setting runs ~6 times per avatar per frame: reuse one transform table (UE4SS copies it on each call) and
+-- build each bone's FName once instead of per call.
+local XF = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = 0, Y = 0, Z = 0 }, Scale3D = { X = 1, Y = 1, Z = 1 } }
+local FN = setmetatable({}, { __index = function(t, k) local v = FName(k) t[k] = v return v end })
 local function tv(v) return { v.X, v.Y, v.Z } end
 
 local function logSkelFail(msg)
@@ -206,7 +211,7 @@ end
 
 local function hasBones(comp)
     for _, b in ipairs(DRIVEN) do
-        local ok, idx = pcall(function() return comp:GetBoneIndex(FName(b)) end)
+        local ok, idx = pcall(function() return comp:GetBoneIndex(FN[b]) end)
         if not ok or type(idx) ~= "number" or idx < 0 then return false, b end
     end
     return true
@@ -324,7 +329,7 @@ local function captureRef(av)
     names[#names + 1] = FINGER.r
     for _, b in ipairs(names) do
         local ok, t = pcall(function()
-            local x = comp:GetBoneTransformByName(FName(b), 1)
+            local x = comp:GetBoneTransformByName(FN[b], 1)
             local r, l = x.Rotation, x.Translation
             return { q = { r.X, r.Y, r.Z, r.W }, p = { l.X, l.Y, l.Z } }
         end)
@@ -355,7 +360,10 @@ local function captureRef(av)
 end
 
 local function setBone(comp, bone, loc, q)
-    comp:SetBoneTransformByName(FName(bone), xform(loc, q), 0)   -- 0 = EBoneSpaces::WorldSpace
+    local r, t = XF.Rotation, XF.Translation
+    r.X, r.Y, r.Z, r.W = q[1], q[2], q[3], q[4]
+    t.X, t.Y, t.Z = loc[1], loc[2], loc[3]
+    comp:SetBoneTransformByName(FN[bone], XF, 0)   -- 0 = EBoneSpaces::WorldSpace
 end
 
 -- Drive one arm. `side` "l"/"r"; hand/handq are the network pose. Returns the commanded hand location.
@@ -417,13 +425,13 @@ local function driveArm(av, side, handPos, handQ, cq, cpos, bodyYaw)
 end
 
 local function readBoneLoc(comp, bone)
-    local ok, l = pcall(function() local v = comp:GetBoneLocationByName(FName(bone), 0) return { v.X, v.Y, v.Z } end)
+    local ok, l = pcall(function() local v = comp:GetBoneLocationByName(FN[bone], 0) return { v.X, v.Y, v.Z } end)
     if ok and l and finite(l[1]) and finite(l[2]) and finite(l[3]) then return l end
     return nil
 end
 
 local function resetDriven(av)
-    for _, b in ipairs(DRIVEN) do pcall(function() av.skel.comp:ResetBoneTransformByName(FName(b)) end) end
+    for _, b in ipairs(DRIVEN) do pcall(function() av.skel.comp:ResetBoneTransformByName(FN[b]) end) end
 end
 
 -- Returns false when the avatar must be rebuilt as a primitive one.
@@ -533,7 +541,10 @@ function M.create(id, name, at)
             logRL("ok" .. id, "avatar (game mesh) created for " .. tostring(name) .. " (#" .. id .. ") at " .. fmtv(at), 5)
             return sav
         end
-        logSkelFail(serr)
+        -- A spawn can fail while the world is changing: only give up on game-mesh avatars after repeated failures.
+        skelCreateFails = skelCreateFails + 1
+        if skelCreateFails >= 3 then logSkelFail(serr)
+        else logRL("skelfail" .. id, "avatar: game-mesh avatar failed (" .. tostring(serr) .. "), primitive for now", 5) end
     end
     local color = COLORS[(id % #COLORS) + 1]
     local hand = lighter(color, 0.45)
@@ -656,11 +667,12 @@ local function intact(av)
     return true
 end
 
--- Local viewer position, refreshed once per tick for all plates.
-local viewerAt, viewerT = nil, -1
+-- Local viewer position, read once per tick for all plates (main.lua calls M.newFrame before updating avatars;
+-- os.clock() alone can change mid-tick and re-read it per avatar).
+local viewerAt, viewerStale = nil, true
+function M.newFrame() viewerStale = true end
 local function viewer()
-    local now = os.clock()
-    if now ~= viewerT then viewerT = now viewerAt = pose.viewer() end
+    if viewerStale then viewerStale = false viewerAt = pose.viewer() end
     return viewerAt
 end
 

@@ -45,6 +45,7 @@ local MAX_REPORT = 20             -- destroyed reports per second
 local cand, seen = {}, {}
 local readyAt, nextScan, scanIdx, passes, passAt = nil, 0, 1, 0, 0
 local pollIdx = 1
+local pending, pendingIdx, pendingName = nil, 1, nil   -- FindAllOf result being examined a slice per tick
 local reportBudget, reportAt = MAX_REPORT, 0
 local verify = {}                  -- windows we asked to break: { a, at }
 local errCount = 0
@@ -69,6 +70,7 @@ function M.reset()
     if next(cand) == nil and readyAt == nil and passes == 0 then return end
     cand, seen, verify = {}, {}, {}
     readyAt, nextScan, scanIdx, passes, passAt, pollIdx = nil, 0, 1, 0, 0, 1
+    pending = nil
 end
 
 -- ------------------------------------------------------------------ windows
@@ -128,32 +130,50 @@ local function accept(a)
     return false
 end
 
+local NONE_NAME
+local function simulating(a)
+    local ok = false
+    pcall(function()
+        NONE_NAME = NONE_NAME or FName("None")
+        local c = a:K2_GetRootComponent()
+        ok = ue.valid(c) and c:IsSimulatingPhysics(NONE_NAME) == true
+    end)
+    return ok
+end
+
+local function consider(a, name)
+    if #cand >= MAX_CAND or not ue.valid(a) then return end
+    local sma = name == "StaticMeshActor"
+    if sma and not simulating(a) then return end           -- cheap physics test first: most static meshes are scenery
+    if not accept(a) then return end
+    local k = items.keyOf(a)
+    if not k or seen[k] then return end
+    local ref = items.refOf(a)
+    if not ref then return end
+    seen[k] = true
+    local p, r = a:K2_GetActorLocation(), a:K2_GetActorRotation()
+    cand[#cand + 1] = { a = a, key = k, ref = ref, p = p, r = r, window = name == WINDOW_CLASS }
+end
+
+-- One FindAllOf result is examined a slice per tick: StaticMeshActor alone can return thousands of actors, and
+-- checking them all in one frame was a multi-millisecond hitch in VR.
+local SCAN_PER_TICK = 60
 local function scanClass(name)
     local list = FindAllOf(name)
     if not list then return end
-    local isWindow = name == WINDOW_CLASS
-    for _, a in pairs(list) do
-        if #cand >= MAX_CAND then break end
-        if ue.valid(a) and accept(a) then
-            local k = items.keyOf(a)
-            if k and not seen[k] then
-                local ok = true
-                if name == "StaticMeshActor" then
-                    ok = false
-                    pcall(function()
-                        local c = a:K2_GetRootComponent()
-                        ok = ue.valid(c) and c:IsSimulatingPhysics(FName("None")) == true
-                    end)
-                end
-                local ref = ok and items.refOf(a)
-                if ref then
-                    seen[k] = true
-                    local p, r = a:K2_GetActorLocation(), a:K2_GetActorRotation()
-                    cand[#cand + 1] = { a = a, key = k, ref = ref, p = p, r = r, window = isWindow }
-                end
-            end
-        end
+    local arr = {}
+    for _, a in pairs(list) do arr[#arr + 1] = a end
+    pending, pendingIdx, pendingName = arr, 1, name
+end
+
+local function scanPending()
+    local last = math.min(#pending, pendingIdx + SCAN_PER_TICK - 1)
+    for i = pendingIdx, last do
+        local ok, err = pcall(consider, pending[i], pendingName)
+        if not ok then logErr("scan " .. pendingName, err) end
     end
+    pendingIdx = last + 1
+    if pendingIdx > #pending or #cand >= MAX_CAND then pending = nil end
 end
 
 local function scanStep(now)
@@ -166,6 +186,16 @@ local function scanStep(now)
         end
         return l
     end)()
+    local function passDone()
+        passes = passes + 1
+        passAt = now
+        ue.log(string.format("worldsync: %d map objects watched (pass %d)", #cand, passes))
+    end
+    if pending then
+        scanPending()
+        if not pending and scanIdx > #classes then passDone() end
+        return
+    end
     if scanIdx <= #classes then
         if now >= nextScan then
             nextScan = now + SCAN_STEP
@@ -173,11 +203,7 @@ local function scanStep(now)
             scanIdx = scanIdx + 1
             local ok, err = pcall(scanClass, name)
             if not ok then logErr("scan " .. name, err) end
-            if scanIdx > #classes then
-                passes = passes + 1
-                passAt = now
-                ue.log(string.format("worldsync: %d map objects watched (pass %d)", #cand, passes))
-            end
+            if scanIdx > #classes and not pending then passDone() end
         end
     elseif passes == 1 and now - passAt >= RESCAN then
         scanIdx = 1
@@ -230,7 +256,13 @@ local function pollSlice(now, dt)
             end
         end
     end
-    -- Remove vanished actors (last index first). A burst of them is a level unloading: forget quietly.
+    -- Remove vanished actors (highest index first). The slice can wrap past the end of cand, so goneList isn't
+    -- necessarily ascending: sort it, or removing a low index first shifts the list and drops a live actor.
+    -- A burst of them is a level unloading: forget quietly.
+    table.sort(goneList)
+    local before = 0
+    for _, gi in ipairs(goneList) do if gi < pollIdx then before = before + 1 end end
+    pollIdx = pollIdx - before
     for i = #goneList, 1, -1 do
         local c = cand[goneList[i]]
         table.remove(cand, goneList[i])

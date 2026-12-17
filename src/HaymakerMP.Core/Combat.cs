@@ -19,7 +19,8 @@ public sealed class CombatConfig
     public float BlockRadius = 18f;           // a defender hand this close to the impact point blocks it
     public float HandTolerance = 30f;         // attacker limb must have been within this of the claimed impact
     public float HeadRadius = 25f, BodyRadius = 40f;
-    public int MaxRewindMs = 350;
+    public int MaxRewindMs = 350;             // how far the target is rewound (what the attacker saw)
+    public int MaxClaimAgeMs = 1200;          // a claim may arrive this late behind the attacker's newest pose (lost + resent)
     public int LimbCooldownMs = 220;          // one swing produces one hit per target
     public float ImpulsePerSpeed = 6f;        // kg-equivalent; impulse = dir * speed * this
     public float StunDamageThreshold = 18f;
@@ -27,6 +28,9 @@ public sealed class CombatConfig
     public float WeaponReach = 130f;          // hand-to-impact distance allowed for held weapons
     public float WeaponLever = 2.5f;          // weapon far end vs hand speed
     public float SpeedSlack = 0.6f;           // claimed speed may exceed the host-observed speed by 1/0.6
+    public int SpeedWindowBeforeMs = 120;     // host-observed speed = peak over [impact - before, impact + after]: a fist
+    public int SpeedWindowAfterMs = 40;       //   is fastest just before contact, not at the interpolated contact instant
+    public float TimingSlackMs = 20f;         // hand-position tolerance grows by this much travel at the claimed speed
 }
 
 /// <summary>Host-side history of a player's received poses, indexed by the sender's clock.</summary>
@@ -35,9 +39,41 @@ public sealed class PoseHistory
     readonly PlayerPose[] _ring = new PlayerPose[96];   // ~2-3 s at 30-45 Hz
     int _head, _count;
 
+    internal void Clear() => _head = _count = 0;
     public void Add(PlayerPose p) { _ring[_head] = p; _head = (_head + 1) % _ring.Length; if (_count < _ring.Length) _count++; }
 
     public PlayerPose? Latest => _count == 0 ? null : _ring[(_head - 1 + _ring.Length) % _ring.Length];
+
+    /// <summary>
+    /// Fastest the given hand moved between sender times <paramref name="from"/> and <paramref name="to"/>: the larger of the
+    /// reported velocities and the speed implied by consecutive positions (catches a velocity field that lags the motion).
+    /// </summary>
+    public float PeakHandSpeed(bool left, uint from, uint to)
+    {
+        float peak = 0;
+        PlayerPose? prev = null;
+        for (int i = _count - 1; i >= 0; i--)                    // oldest to newest
+        {
+            var p = _ring[(_head - 1 - i + 2 * _ring.Length) % _ring.Length];
+            bool inside = unchecked((int)(p.TimeMs - from)) >= 0 && unchecked((int)(to - p.TimeMs)) >= 0;
+            if (inside)
+            {
+                peak = MathF.Max(peak, (left ? p.LeftHandVelocity : p.RightHandVelocity).Length());
+                if (prev != null)
+                {
+                    int dt = unchecked((int)(p.TimeMs - prev.TimeMs));
+                    if (dt >= 5 && dt <= 100)
+                    {
+                        var a = left ? prev.LeftHand.Position : prev.RightHand.Position;
+                        var b = left ? p.LeftHand.Position : p.RightHand.Position;
+                        peak = MathF.Max(peak, Vector3.Distance(a, b) * 1000f / dt);
+                    }
+                }
+            }
+            prev = p;
+        }
+        return peak;
+    }
 
     /// <summary>Pose at sender time t (interpolated), or null if t is outside the stored window.</summary>
     public PlayerPose? At(uint t)
@@ -67,7 +103,7 @@ public sealed class CombatantState
     public double StunUntilMs, RespawnAtMs;
     public uint LastClaimId;
     public int Kills, Deaths;
-    public readonly Dictionary<(Limb, byte), double> LastHitAt = new();
+    public readonly Dictionary<(Limb, byte), double> LastHitAt = new();   // attacker-clock time of the last accepted hit
     public readonly PoseHistory History = new();
 }
 
@@ -123,43 +159,16 @@ public sealed class CombatAuthority
         if (!atk.Alive || atk.Posture == Posture.Ragdoll) return (HitVerdict.AttackerDead, null);
         if (!tgt.Alive) return (HitVerdict.TargetDead, null);
 
-        if (atk.LastHitAt.TryGetValue((c.Limb, c.TargetId), out var last) && hostNowMs - last < cfg.LimbCooldownMs)
+        // Cooldown runs on the attacker's clock: network jitter or a retransmit can't turn one swing into two hits.
+        if (atk.LastHitAt.TryGetValue((c.Limb, c.TargetId), out var last) && unchecked((int)(c.AttackerTimeMs - (uint)last)) < cfg.LimbCooldownMs)
             return (HitVerdict.Cooldown, null);
 
         float speed = c.ImpactVelocity.Length();
         if (!float.IsFinite(speed) || speed > cfg.MaxHumanLimbSpeed) return (HitVerdict.SpeedImplausible, null);
         if (speed < cfg.MinDamageSpeed) return (HitVerdict.TooSlow, null);
 
-        // Rewind the attacker to the claimed impact time and check the limb was really there.
-        var atkLatest = atk.History.Latest;
-        if (atkLatest == null) return (HitVerdict.LimbNotThere, null);
-        if (unchecked((int)(atkLatest.TimeMs - c.AttackerTimeMs)) > cfg.MaxRewindMs + 200) return (HitVerdict.TooOld, null);
-        var atkPose = atk.History.At(c.AttackerTimeMs);
-        if (atkPose == null) return (HitVerdict.LimbNotThere, null);
-        if (c.Limb is Limb.LeftHand or Limb.RightHand or Limb.Weapon)
-        {
-            var hand = c.Limb == Limb.LeftHand ? atkPose.LeftHand.Position : atkPose.RightHand.Position;
-            var vel = c.Limb == Limb.LeftHand ? atkPose.LeftHandVelocity : atkPose.RightHandVelocity;
-            float lever = 1f;
-            if (c.Limb == Limb.Weapon)
-            {
-                // A weapon can be in either hand; use the one nearer the impact. Its far end moves
-                // faster than the hand holding it (lever), so allow up to WeaponLever x hand speed.
-                if (Vector3.Distance(atkPose.LeftHand.Position, c.ImpactPoint) < Vector3.Distance(hand, c.ImpactPoint))
-                { hand = atkPose.LeftHand.Position; vel = atkPose.LeftHandVelocity; }
-                lever = cfg.WeaponLever;
-            }
-            float reach = c.Limb == Limb.Weapon ? cfg.WeaponReach : cfg.HandTolerance;   // weapons extend past the hand
-            if (Vector3.Distance(hand, c.ImpactPoint) > reach) return (HitVerdict.LimbNotThere, null);
-            // Host saw this hand move; claimed speed must be roughly consistent with what we received.
-            if (speed > MathF.Max(vel.Length() * lever, cfg.MinDamageSpeed) / cfg.SpeedSlack)
-                return (HitVerdict.SpeedImplausible, null);
-        }
-        else
-        {
-            // Kicks/knees: Haymaker infers legs from gestures; we only check the strike was near the attacker's body.
-            if (Vector3.Distance(atkPose.RootPosition, c.ImpactPoint) > 160f) return (HitVerdict.LimbNotThere, null);
-        }
+        var limbVerdict = CheckAttackerLimb(atk, c, speed);
+        if (limbVerdict != null) return (limbVerdict.Value, null);
 
         // Rewind the target to what the attacker was seeing and check the impact point is on its body.
         var tgtLatest = tgt.History.Latest;
@@ -179,7 +188,7 @@ public sealed class CombatAuthority
         float dmg = ComputeDamage(c, zone, speed);
         if (blocked) dmg *= cfg.BlockMultiplier;
 
-        atk.LastHitAt[(c.Limb, c.TargetId)] = hostNowMs;
+        atk.LastHitAt[(c.Limb, c.TargetId)] = c.AttackerTimeMs;
         tgt.Health = MathF.Max(0, tgt.Health - dmg);
         var dir = speed > 0 ? c.ImpactVelocity / speed : Vector3.UnitX;
         var evt = new DamageEvent
@@ -202,6 +211,46 @@ public sealed class CombatAuthority
             tgt.StunUntilMs = hostNowMs + cfg.StunSeconds * 1000;
         }
         return (HitVerdict.Accepted, evt);
+    }
+
+    /// <summary>
+    /// Rewind the attacker to the claimed impact time and check the limb was really there, moving about as fast as
+    /// claimed. Null = plausible. Shared by player-vs-player and player-vs-enemy hits.
+    /// </summary>
+    public HitVerdict? CheckAttackerLimb(CombatantState atk, HitClaim c, float speed)
+    {
+        var cfg = Config;
+        var atkLatest = atk.History.Latest;
+        if (atkLatest == null) return HitVerdict.LimbNotThere;
+        if (unchecked((int)(atkLatest.TimeMs - c.AttackerTimeMs)) > cfg.MaxClaimAgeMs) return HitVerdict.TooOld;
+        var atkPose = atk.History.At(c.AttackerTimeMs);
+        if (atkPose == null) return HitVerdict.LimbNotThere;
+        if (c.Limb is Limb.LeftHand or Limb.RightHand or Limb.Weapon)
+        {
+            bool left = c.Limb == Limb.LeftHand;
+            var hand = left ? atkPose.LeftHand.Position : atkPose.RightHand.Position;
+            float lever = 1f;
+            if (c.Limb == Limb.Weapon)
+            {
+                // A weapon can be in either hand; use the one nearer the impact. Its far end moves
+                // faster than the hand holding it (lever), so allow up to WeaponLever x hand speed.
+                if (Vector3.Distance(atkPose.LeftHand.Position, c.ImpactPoint) < Vector3.Distance(hand, c.ImpactPoint))
+                { hand = atkPose.LeftHand.Position; left = true; }
+                lever = cfg.WeaponLever;
+            }
+            // Weapons extend past the hand; a fast fist travels a few cm in the claim's timing uncertainty.
+            float reach = (c.Limb == Limb.Weapon ? cfg.WeaponReach : cfg.HandTolerance) + speed / lever * cfg.TimingSlackMs / 1000f;
+            if (Vector3.Distance(hand, c.ImpactPoint) > reach) return HitVerdict.LimbNotThere;
+            // Host saw this hand move; claimed speed must be roughly consistent with the peak it received around impact.
+            float seen = atk.History.PeakHandSpeed(left, c.AttackerTimeMs - (uint)cfg.SpeedWindowBeforeMs, c.AttackerTimeMs + (uint)cfg.SpeedWindowAfterMs);
+            if (speed > MathF.Max(seen * lever, cfg.MinDamageSpeed) / cfg.SpeedSlack) return HitVerdict.SpeedImplausible;
+        }
+        else
+        {
+            // Kicks/knees: Haymaker infers legs from gestures; we only check the strike was near the attacker's body.
+            if (Vector3.Distance(atkPose.RootPosition, c.ImpactPoint) > 160f) return HitVerdict.LimbNotThere;
+        }
+        return null;
     }
 
     public float ComputeDamage(HitClaim c, HitZone zone, float speed)

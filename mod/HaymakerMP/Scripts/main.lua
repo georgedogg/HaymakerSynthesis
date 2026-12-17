@@ -32,10 +32,14 @@ local wantMap = nil   -- map the session is on; we load it when it differs from 
 -- different map than the session's, the player chose it in the game's own menu (our loads only go to wantMap).
 local enumAtIntent = nil
 local function setWant(map)
-    if map ~= wantMap then enumAtIntent = maps.currentEnum() end
+    if map ~= wantMap then
+        enumAtIntent = maps.currentEnum()
+        maps.resetTries()
+    end
     wantMap = map
 end
 local followAt, revertNoticeAt = 0, 0
+local sameMapCached, sameMapAt, sameMapFor = false, -1, nil
 
 net.on("HOSTING", function(t)
     ue.log("hosting " .. net.dec(t[3]) .. " on UDP " .. t[4])
@@ -74,7 +78,13 @@ net.on("OBJDEL", items.onDestroy)
 net.onObject = items.onState
 combat.onKill = function(text) menu.toast(text, 4) ue.log(text) end
 net.on("JOIN", function(t) menu.toast(net.dec(t[4]) .. " joined", 3) end)
-net.on("LEFT", function(t) menu.toast(net.dec(t[4]) .. " left", 3) avatars.destroy(tonumber(t[3])) end)
+net.on("LEFT", function(t)
+    -- t[4] is the reason; the name comes from the scoreboard/remotes, which still hold the player during this frame.
+    local id = tonumber(t[3])
+    local name = (net.scores[id] and net.scores[id].name) or (net.remotes[id] and net.remotes[id].name) or ("Player " .. tostring(id))
+    menu.toast(name .. " left", 3)
+    avatars.destroy(id)
+end)
 net.on("REJECT", function(t) menu.toast("Can't join: " .. net.dec(t[3]), 8) avatars.destroyAll() end)
 net.on("DISC", function(t)
     menu.toast("Disconnected: " .. net.dec(t[3]), 8)
@@ -124,7 +134,7 @@ local lastMapCheck = 0
 local wasInSession = false
 local diagItemMap, diagItemUntil = nil, 0   -- self-test: spawn an item once this map is loaded
 local diagNext = 0
-local aiRestoreChecked = false
+local aiRestoreChecked, aiRestoreRetryAt = false, 0
 local onMapLogged = nil
 local diagLog = 0
 local TRACE = flag("diag_trace.flag")
@@ -136,20 +146,39 @@ end
 
 combat.step = step
 
+-- One failing subsystem must not stop the ones after it (the menu, and the gesture that opens it, run last).
+local safeErrors = {}
+local function safe(name, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        local n = (safeErrors[name] or 0) + 1
+        safeErrors[name] = n
+        if n < 10 or n % 500 == 0 then ue.log(name .. " error: " .. tostring(err)) end
+    end
+end
+
 local function tick()
     local me
     local inSession = net.state == "host" or net.state == "client"
     local line
     step("pose")
     line, me = pose.read()
-    if inSession and line then net.send(line) end
+    if inSession and line and sameMapCached and sameMapFor == wantMap and not maps.loading() then
+        net.send(line)
+    end
 
     step("net")
     net.tick()
+    -- The reply can join or leave a session during this very frame.
+    inSession = net.state == "host" or net.state == "client"
 
     -- MMA servers can switch the game's own AI fighters off (before the map loads, so they never spawn).
-    if not aiRestoreChecked and ue.valid(ue.gi()) then aiRestoreChecked = true mma.restoreAfterCrash() end
-    mma.applyAi(inSession and net.gameMode == 1 and not net.aiFighters)
+    -- The crash-restore must finish first: applyAi would otherwise save the crashed session's 0/0 as "the player's".
+    if not aiRestoreChecked and ue.valid(ue.gi()) and os.clock() >= aiRestoreRetryAt then
+        aiRestoreRetryAt = os.clock() + 2
+        aiRestoreChecked = mma.restoreAfterCrash()
+    end
+    if aiRestoreChecked then mma.applyAi(inSession and net.gameMode == 1 and not net.aiFighters) end
 
     -- The session's map (host's choice, or the last map change) is what everyone should be on.
     if inSession and net.map ~= "" and net.map ~= wantMap then
@@ -174,6 +203,7 @@ local function tick()
                 net.send("MAPREQ " .. net.enc(cur))
             end
         elseif maps.isLoaded(wantMap) then
+            enumAtIntent = curEnum
             maps.resetTries()
             if onMapLogged ~= wantMap then
                 onMapLogged = wantMap
@@ -191,31 +221,56 @@ local function tick()
 
     -- Players are shown unless we know we're on a different map than the session. If the map can't be
     -- detected after loading it, assume we're there rather than hiding everyone.
-    local sameMap = not maps.loading() and (not wantMap or maps.isLoaded(wantMap) or maps.gaveUp(wantMap))
+    -- isLoaded walks the streamed levels (UFunction calls + strings) when the game's map enum doesn't match:
+    -- re-check it 4x a second rather than every frame.
+    local sameMap
+    if not inSession or not wantMap or maps.loading() then
+        sameMap, sameMapCached, sameMapAt, sameMapFor = false, false, -1, nil
+    else
+        if wantMap ~= sameMapFor or os.clock() - sameMapAt > 0.25 then
+            sameMapFor, sameMapAt = wantMap, os.clock()
+            -- After giving up on loading (the map can't be detected) still play, unless the game clearly reports a
+            -- DIFFERENT known map: then items/enemies would be matched against the wrong level.
+            local ok = maps.isLoaded(wantMap)
+            -- Once we arrive, returning to the pre-travel map is a new choice.
+            if ok then enumAtIntent = maps.currentEnum() end
+            if not ok and maps.gaveUp(wantMap) then
+                local cur = maps.current()
+                ok = cur == nil or cur == wantMap
+            end
+            sameMapCached = ok
+        end
+        sameMap = sameMapCached
+    end
     if inSession and sameMap and not combat.hasSpawnPoint() and me and not maps.loading() then
         local pawn = ue.pawn()
         if pawn then pcall(function() combat.setSpawnPoint(pawn:K2_GetActorLocation()) end) end
     end
     step("items")
-    items.tick(inSession and sameMap)
+    safe("items", items.tick, inSession and sameMap)
     step("enemies")
-    pcall(enemies.tick, inSession, sameMap)
+    safe("enemies", enemies.tick, inSession, sameMap)
     step("hud")
-    combat.hudTick(me, inSession)
+    safe("hud", combat.hudTick, me, inSession)
     step("post-hud")
-    mma.tick(inSession and sameMap)
-    if not inSession and wasInSession then items.reset(true) combat.reset() mma.reset() pcall(enemies.reset) end
+    safe("mma", mma.tick, inSession and sameMap)
+    if not inSession and wasInSession then
+        items.reset(true) combat.reset() mma.reset() pcall(enemies.reset)
+        followAt, lastMapCheck, onMapLogged = -1e9, -1e9, nil
+        setWant(nil)   -- a Leave sends no DISC: forget the old session's map, or the next join may ask the host to move
+    end
     wasInSession = inSession
     if inSession and sameMap then
+        avatars.newFrame()
         for _, rp in pairs(net.remotes) do
             rp.score = net.scores[rp.id]
             local ok, err = pcall(avatars.update, rp)
             if not ok then ue.log("avatar update: " .. tostring(err)) avatars.destroy(rp.id) end
         end
         step("avatars")
-        avatars.sync(net.remotes)
+        safe("avatars", avatars.sync, net.remotes)
         step("detect")
-        if me then combat.detect(me) pcall(enemies.detect, me) end
+        if me then safe("detect", combat.detect, me) pcall(enemies.detect, me) end
     elseif next(avatars.list) then
         avatars.destroyAll()
     end
@@ -239,11 +294,11 @@ local function tick()
     end
 
     step("gesture")
-    if me then menuGesture(me) end
+    if me then safe("gesture", menuGesture, me) end
     step("menu")
-    menu.tick(me)
+    safe("menu", menu.tick, me)
     step("gamemenu")
-    pcall(gamemenu.tick, me)
+    safe("gamemenu", gamemenu.tick, me)
     step("end")
 end
 

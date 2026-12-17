@@ -162,6 +162,9 @@ function M.onDamage(t)
     local pawn = ue.pawn()
     if not pawn then return end
     local bone = zone == 0 and "head" or (zone == 1 and "spine_03" or "upperarm_r")
+    -- The game's handler subtracts dmg from the pawn's current health; on a knock-out hit that would reach 0 and start
+    -- the game's own death flow. Raise it first so the handler lands on (about) the host's value, never on 0.
+    pcall(function() pawn:SetHealth(math.max(newHp, 1) + dmg) end)
     local ok, err = pcall(function()
         -- The game's own handler: screen flash, hit sounds, low-health effects.
         pawn["Player takes damage"](pawn, dmg, nil, FName(bone), imp, "HaymakerMP")
@@ -179,6 +182,7 @@ end
 -- ------------------------------------------------------------------ death screen
 
 local deathText = nil
+local deathShown = nil          -- text currently on deathText (SetText only when it changes)
 local respawnAt = 0
 local spawnPoint = nil
 
@@ -225,13 +229,14 @@ function M.knockout(attacker)
     local pawn = ue.pawn()
     if pawn then pcall(function() pawn:SetCombatantAlive(false) end) end   -- the game's bots stop targeting a downed player
     deathText = deathText or textActor(9, { R = 255, G = 230, B = 230, A = 255 })
+    deathShown = nil
 end
 
 function M.respawn()
     local was = M.knockedOut
     M.knockedOut = false
     M.health = M.maxHealth
-    ue.destroy(deathText) deathText = nil
+    ue.destroy(deathText) deathText = nil deathShown = nil
     local pawn = ue.pawn()
     pcall(function()
         local cm = ue.pc().PlayerCameraManager
@@ -271,13 +276,12 @@ M.step = function() end
 function M.hudTick(me, show)
     if M.knockedOut and ue.valid(deathText) then
         local left = math.max(0, math.ceil(respawnAt - os.clock()))
-        pcall(function()
-            if net.gameMode == 1 then
-                deathText.TextRender:SetText(string.format("KNOCKED OUT%s", M.killedBy and (" by " .. M.killedBy) or ""))
-            else
-                deathText.TextRender:SetText(string.format("KNOCKED OUT%s\nRespawning in %d", M.killedBy and (" by " .. M.killedBy) or "", left))
-            end
-        end)
+        local by = M.killedBy and (" by " .. M.killedBy) or ""
+        local txt = net.gameMode == 1 and ("KNOCKED OUT" .. by) or string.format("KNOCKED OUT%s\nRespawning in %d", by, left)
+        if txt ~= deathShown then
+            deathShown = txt
+            pcall(function() deathText.TextRender:SetText(txt) end)
+        end
         inFrontOfCamera(deathText, 80, -5)
     end
     if not show or not me then

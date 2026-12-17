@@ -20,6 +20,7 @@ local M = {
 }
 
 local outQ = {}
+local STREAM_CMDS = { P = true, H = true, OS = true, EP = true, ES = true }   -- resent every frame/tick anyway
 local handlers = {}
 local w, r
 local pipeName
@@ -69,7 +70,11 @@ local function close()
     w, r = nil, nil
     M.online = false
     M.state = "offline"
-    M.remotes = {}
+    M.remotes, M.scores, M.servers, M.friends = {}, {}, {}, nil
+    M.me, M.match, M.isHost, M.steam = nil, nil, false, false
+    M.localId, M.players, M.maxPlayers = 0, 0, 0
+    M.map, M.serverName, M.status = "", "", "Reconnecting to sidecar..."
+    pipeName, outQ = nil, {}
 end
 
 local function tryOpen()
@@ -154,19 +159,30 @@ function M.tick()
     if not M.online then
         local now = nowMs()
         if not pipeName or now - launchedAt > 20000 then
-            if io.open((MOD_DIR .. "sidecar/HaymakerMP.Sidecar.exe"), "rb") then launch()
+            local exe = io.open((MOD_DIR .. "sidecar/HaymakerMP.Sidecar.exe"), "rb")
+            if exe then exe:close() launch()
             else M.status = "sidecar missing (reinstall HaymakerMP)" return end
         end
         if now - lastTryOpen > 250 then lastTryOpen = now tryOpen() end
-        if not M.online then outQ = {} return end
+        if not M.online then
+            -- Per-frame streams are useless once stale; commands (HOST, JOIN, LIST, ...) wait for the sidecar.
+            local keep = {}
+            for _, l in ipairs(outQ) do
+                local cmd = l:match("^(%S+)")
+                if not STREAM_CMDS[cmd] then keep[#keep + 1] = l end
+            end
+            while #keep > 32 do table.remove(keep, 1) end
+            outQ = keep
+            return
+        end
     end
     local payload = table.concat(outQ, "\n")
     local askedList = ("\n" .. payload):find("\nLIST") ~= nil or ("\n" .. payload):find("\nREFRESH") ~= nil
     outQ = {}
     local ok, err = pcall(function()
-        if #payload > 0 then w:write(payload, "\n") end
-        w:write(".\n")
-        w:flush()
+        if #payload > 0 then assert(w:write(payload, "\n")) end
+        assert(w:write(".\n"))
+        assert(w:flush())
     end)
     if not ok then ue.log("sidecar pipe write failed: " .. tostring(err)) close() return end
 
@@ -178,7 +194,9 @@ function M.tick()
         local line = r:read("l")
         if line == nil then ue.log("sidecar pipe closed") close() return end
         if line == "." then break end
-        handleLine(split(line))
+        -- A bad line must not abort the read: the rest of this reply would be read as the next one (pipe desync).
+        local ok, err = pcall(handleLine, split(line))
+        if not ok then ue.log("bad sidecar line (" .. line:sub(1, 40) .. "): " .. tostring(err)) end
     end
     for id, rp in pairs(M.remotes) do if not rp.seen then M.remotes[id] = nil end end
     if M._list or askedList then M.servers = M._list or {} end

@@ -133,15 +133,14 @@ public sealed class EnemyBuffer
     public int DelayMs { get; set; } = 140;          // enemies stream at ~15 Hz: render ~2 snapshots behind
     public float SnapDistanceCm { get; set; } = 400f;
     readonly List<EnemyPose> _s = new();
-    double _offset = double.NaN;
+    readonly ClockSync _sync = new() { MaxDelayMs = 400 };
 
     public int Count => _s.Count;
 
     public void Add(EnemyPose p, double localNowMs)
     {
         if (_s.Count > 1 && unchecked((int)(p.TimeMs - _s[0].TimeMs)) < 0) return;   // older than what we already render from
-        double off = p.TimeMs - localNowMs;
-        _offset = double.IsNaN(_offset) ? off : Math.Max(off, _offset - 0.02);
+        _sync.Observe(p.TimeMs, localNowMs);
         int i = _s.Count;
         while (i > 0 && unchecked((int)(_s[i - 1].TimeMs - p.TimeMs)) > 0) i--;
         if (i > 0 && _s[i - 1].TimeMs == p.TimeMs) return;
@@ -152,7 +151,7 @@ public sealed class EnemyBuffer
     public EnemyPose? Sample(double localNowMs)
     {
         if (_s.Count == 0) return null;
-        double t = localNowMs + _offset - DelayMs;
+        double t = _sync.RenderTime(localNowMs, DelayMs);
         while (_s.Count > 2 && _s[1].TimeMs <= t) _s.RemoveAt(0);
         var a = _s[0];
         if (_s.Count == 1 || t <= a.TimeMs) return a;
@@ -219,32 +218,15 @@ public static class EnemyCombat
         if (!atk.Alive || atk.Posture == Posture.Ragdoll) return (HitVerdict.AttackerDead, null);
         if (enemy.IsGhost) return (HitVerdict.UnknownEnemy, null);
         if (enemy.Dead) return (HitVerdict.EnemyDead, null);
-        if (enemy.HitAt.TryGetValue((attackerId, c.Limb), out var last) && nowMs - last < cfg.HitCooldownMs) return (HitVerdict.Cooldown, null);
+        if (enemy.HitAt.TryGetValue((attackerId, c.Limb), out var last) && unchecked((int)(c.AttackerTimeMs - (uint)last)) < cfg.HitCooldownMs) return (HitVerdict.Cooldown, null);
 
         float speed = c.ImpactVelocity.Length();
         if (!float.IsFinite(speed) || speed > cc.MaxHumanLimbSpeed) return (HitVerdict.SpeedImplausible, null);
         if (speed < cc.MinDamageSpeed) return (HitVerdict.TooSlow, null);
 
         // The attacker's limb must really have been at the claimed point (same rewind as player vs player).
-        var latest = atk.History.Latest;
-        if (latest == null) return (HitVerdict.LimbNotThere, null);
-        if (unchecked((int)(latest.TimeMs - c.AttackerTimeMs)) > cc.MaxRewindMs + 200) return (HitVerdict.TooOld, null);
-        var ap = atk.History.At(c.AttackerTimeMs);
-        if (ap == null) return (HitVerdict.LimbNotThere, null);
-        if (c.Limb is Limb.LeftHand or Limb.RightHand or Limb.Weapon)
-        {
-            var hand = c.Limb == Limb.LeftHand ? ap.LeftHand.Position : ap.RightHand.Position;
-            var vel = c.Limb == Limb.LeftHand ? ap.LeftHandVelocity : ap.RightHandVelocity;
-            float lever = 1f;
-            if (c.Limb == Limb.Weapon)
-            {
-                if (Vector3.Distance(ap.LeftHand.Position, c.ImpactPoint) < Vector3.Distance(hand, c.ImpactPoint)) { hand = ap.LeftHand.Position; vel = ap.LeftHandVelocity; }
-                lever = cc.WeaponLever;
-            }
-            if (Vector3.Distance(hand, c.ImpactPoint) > (c.Limb == Limb.Weapon ? cc.WeaponReach : cc.HandTolerance)) return (HitVerdict.LimbNotThere, null);
-            if (speed > MathF.Max(vel.Length() * lever, cc.MinDamageSpeed) / cc.SpeedSlack) return (HitVerdict.SpeedImplausible, null);
-        }
-        else if (Vector3.Distance(ap.RootPosition, c.ImpactPoint) > 160f) return (HitVerdict.LimbNotThere, null);
+        var limbVerdict = combat.CheckAttackerLimb(atk, c, speed);
+        if (limbVerdict != null) return (limbVerdict.Value, null);
 
         // The point must be on the enemy's body as the host last saw it (the client rendered ~140 ms in the past: loose radius).
         byte bone = 0; float dist;
@@ -259,7 +241,7 @@ public static class EnemyCombat
 
         var zone = EnemyBones.ZoneOf(bone);
         float dmg = combat.ComputeDamage(c, zone, speed) * cfg.DamageScale;
-        enemy.HitAt[(attackerId, c.Limb)] = nowMs;
+        enemy.HitAt[(attackerId, c.Limb)] = c.AttackerTimeMs;   // attacker clock, like player hits
         var dir = speed > 0 ? c.ImpactVelocity / speed : Vector3.UnitX;
         var evt = new EnemyHitEvent
         {

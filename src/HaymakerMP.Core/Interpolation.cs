@@ -3,9 +3,74 @@ using System.Numerics;
 namespace HaymakerMP.Core;
 
 /// <summary>
+/// Turns arrivals of sender-clock-stamped snapshots into a smooth render clock (in the sender's clock).
+/// <list type="bullet">
+/// <item>Offset (senderClock - localClock) = the least-delayed arrival over the last 1-2 s. A lasting latency change
+/// (Wi-Fi roaming, Steam switching to a relay) is followed within 2 s instead of starving the buffer for a minute.</item>
+/// <item>Jitter = how much later than that best arrival packets typically land. On a jittery link the render delay
+/// grows above the configured minimum so the buffer doesn't run dry; on a clean link it stays at the minimum.</item>
+/// <item>The render time slews toward its target at up to ±5 % playback speed, so corrections never show as jumps.</item>
+/// </list>
+/// </summary>
+public sealed class ClockSync
+{
+    public double WindowMs { get; set; } = 1000;
+    public double MaxSlew { get; set; } = 0.05;
+    public double SnapMs { get; set; } = 250;
+    public int MaxDelayMs { get; set; } = 300;
+
+    double _cur = double.NegativeInfinity, _prev = double.NegativeInfinity, _bucketStart = double.NaN;
+    double _renderOffset = double.NaN, _lastStep = double.NaN;
+    uint _lastSenderTime; bool _hasSender;
+
+    /// <summary>Mean lateness of arrivals behind the best one (ms).</summary>
+    public double JitterMs { get; private set; }
+    /// <summary>Mean spacing of the sender's snapshots (ms).</summary>
+    public double IntervalMs { get; private set; } = 25;
+    public bool HasData => !double.IsNaN(_renderOffset);
+    double TargetOffset => Math.Max(_cur, _prev);
+
+    public void Observe(uint senderTimeMs, double localNowMs)
+    {
+        // Only in-order data says anything about the current delay: a stale or duplicate packet arriving after a
+        // pause would otherwise look like a huge latency jump and drag the render clock seconds into the past.
+        if (_hasSender && unchecked((int)(senderTimeMs - _lastSenderTime)) <= 0) return;
+        double off = senderTimeMs - localNowMs;
+        if (double.IsNaN(_bucketStart) || localNowMs - _bucketStart >= WindowMs)
+        {
+            bool stale = !double.IsNaN(_bucketStart) && localNowMs - _bucketStart >= 2 * WindowMs;
+            _prev = stale ? double.NegativeInfinity : _cur;
+            _cur = double.NegativeInfinity; _bucketStart = localNowMs;
+        }
+        if (off > _cur) _cur = off;
+        JitterMs += (Math.Min(TargetOffset - off, 500) - JitterMs) * 0.05;
+        if (_hasSender) IntervalMs += (Math.Clamp(unchecked((int)(senderTimeMs - _lastSenderTime)), 5, 500) - IntervalMs) * 0.1;
+        _lastSenderTime = senderTimeMs; _hasSender = true;
+    }
+
+    /// <summary>Render delay actually used: the configured minimum, raised on jittery links (max <see cref="MaxDelayMs"/>).</summary>
+    public double EffectiveDelay(int minDelayMs) =>
+        Math.Clamp(Math.Max(minDelayMs, IntervalMs * 1.5 + JitterMs * 3 + 10), minDelayMs, Math.Max(minDelayMs, MaxDelayMs));
+
+    /// <summary>Sender-clock time to render at local time <paramref name="localNowMs"/>.</summary>
+    public double RenderTime(double localNowMs, int minDelayMs)
+    {
+        double target = TargetOffset - EffectiveDelay(minDelayMs);
+        if (double.IsNaN(_renderOffset) || Math.Abs(target - _renderOffset) > SnapMs) _renderOffset = target;
+        else
+        {
+            double step = Math.Max(0, localNowMs - _lastStep) * MaxSlew;
+            _renderOffset += Math.Clamp(target - _renderOffset, -step, step);
+        }
+        _lastStep = localNowMs;
+        return localNowMs + _renderOffset;
+    }
+}
+
+/// <summary>
 /// Snapshot interpolation for one remote player.
-/// Samples are time-stamped with the *sender's* clock; we estimate the clock offset from arrivals
-/// (min-filtered, so jitter only ever adds delay) and render at (estimatedSenderNow - Delay).
+/// Samples are time-stamped with the *sender's* clock; <see cref="ClockSync"/> maps them to a smooth render clock
+/// running (adaptive) Delay behind the newest data.
 /// Missing packets are bridged by interpolating between neighbours; if the buffer runs dry we
 /// extrapolate briefly (<= MaxExtrapolationMs) using hand velocities, then hold.
 /// </summary>
@@ -19,34 +84,36 @@ public sealed class InterpolationBuffer
     public int Capacity { get; } = 64;
 
     private readonly List<PlayerPose> _samples = new();
-    private double _offsetMs = double.NaN;             // senderTime - localTime (best/min estimate)
+    private readonly ClockSync _sync = new();
     private ushort _lastSeq;
     private bool _hasSeq;
 
+    // Keep sequence and clock continuity across travel on the same connection.
+    internal void ClearSamples() => _samples.Clear();
     public int Count => _samples.Count;
+    public ClockSync Clock => _sync;
 
     /// <summary>Add a received pose. <paramref name="localNowMs"/> is the receiver clock.</summary>
-    public void Add(PlayerPose p, double localNowMs)
+    public bool Add(PlayerPose p, double localNowMs)
     {
         // Drop stale / duplicate packets (seq is 16-bit, compare with wraparound).
-        if (_hasSeq && (short)(p.Seq - _lastSeq) <= 0) return;
+        if (_hasSeq && (short)(p.Seq - _lastSeq) <= 0) return false;
         _lastSeq = p.Seq; _hasSeq = true;
 
-        double off = p.TimeMs - localNowMs;
-        // Track the max offset (= least network delay seen); decay slowly so clock drift is followed.
-        _offsetMs = double.IsNaN(_offsetMs) ? off : Math.Max(off, _offsetMs - 0.02);
+        _sync.Observe(p.TimeMs, localNowMs);
 
         int i = _samples.Count;
         while (i > 0 && unchecked((int)(_samples[i - 1].TimeMs - p.TimeMs)) > 0) i--;
         _samples.Insert(i, p);
         if (_samples.Count > Capacity) _samples.RemoveAt(0);
+        return true;
     }
 
     /// <summary>Returns the pose to render now, or null if nothing has been received.</summary>
     public PlayerPose? Sample(double localNowMs)
     {
         if (_samples.Count == 0) return null;
-        double renderT = localNowMs + _offsetMs - DelayMs;
+        double renderT = _sync.RenderTime(localNowMs, DelayMs);
 
         // Discard samples older than the one just before renderT (keep one for interpolation).
         while (_samples.Count > 2 && _samples[1].TimeMs <= renderT) _samples.RemoveAt(0);

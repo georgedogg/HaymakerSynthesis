@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Text;
 using HaymakerMP.Sidecar;
@@ -55,6 +55,11 @@ var cfg = SidecarConfig.Load(Path.Combine(modDir, "config.json"));
 using var service = new MpService(cfg);
 var cts = new CancellationTokenSource();
 
+// Windows 11 no longer lets the game's 1 ms timer resolution apply to other processes: without this, Sleep(2) below
+// sleeps ~15.6 ms, which caps the network loop at ~64 Hz, quantizes pose sends (40 Hz became ~32 Hz) and adds up to
+// 16 ms of latency to every packet in each direction.
+try { WinTimer.timeBeginPeriod(1); } catch (Exception ex) { Log.Write("timeBeginPeriod failed: " + ex.Message); }
+
 // Network thread: ticks transports, Steam callbacks and session at ~500 Hz (cheap when idle).
 var net = new Thread(() =>
 {
@@ -107,6 +112,11 @@ catch (IOException ex) { Log.Write("pipe error: " + ex.Message); }
 catch (OperationCanceledException) { }
 finally { cts.Cancel(); }
 return 0;
+
+static class WinTimer
+{
+    [System.Runtime.InteropServices.DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint periodMs);
+}
 
 static class Log
 {

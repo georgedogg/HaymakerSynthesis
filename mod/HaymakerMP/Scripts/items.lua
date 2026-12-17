@@ -314,10 +314,12 @@ local function adopt(a, spawnedHere, notHeld)
     elseif mother then
         local mn, cp = shortName(mother), classPath(a)
         if not (mn and cp) then return nil end
-        local base = worldName(mother) .. ":" .. mn .. ">" .. cp
-        ref = base
+        -- "#<player>-<n>": each player numbers their own spawner items, so two players taking items from the same
+        -- spawner never produce the same id (the remote side only reads the part before "#").
+        local base = worldName(mother) .. ":" .. mn .. ">" .. cp .. "#" .. tostring(net.localId or 0) .. "-"
         local n = 1
-        while M.byId[levelId(ref)] or waiting[levelId(ref)] do n = n + 1 ref = base .. "#" .. n end   -- spawner made another one
+        ref = base .. n
+        while M.byId[levelId(ref)] or waiting[levelId(ref)] or M.gone[levelId(ref)] do n = n + 1 ref = base .. n end
         kind = 1
     else
         ref = classPath(a)
@@ -575,7 +577,7 @@ function M.onAnnounce(t)
     local e = M.byId[id]
     if e and ue.valid(e.actor) then
         -- Someone else took an item we already track (e.g. a map item we both touched).
-        if e.localAuth and e.heldHere then return end           -- we're holding it: the host arbitrates
+        if e.localAuth and e.heldHere then return end           -- we're holding it: the host keeps the first holder
         e.localAuth = false
         if not e.follow then setPhysics(e, false) end
         e.follow = { p = s.p, rot = s.rot, v = s.v, at = now, rest = s.rest }
@@ -618,7 +620,8 @@ function M.onState(t)
     end
     local e = M.byId[id]
     if not e or not ue.valid(e.actor) then return end
-    if e.localAuth and e.heldHere then return end            -- we're holding it: our hand wins
+    if e.localAuth and e.heldHere then return end            -- we're holding it: our hand wins here (the host
+                                                             -- shows the first holder to everyone else)
     e.localAuth = false
     if not e.follow then setPhysics(e, false) end
     e.follow = e.follow or {}
@@ -626,7 +629,7 @@ function M.onState(t)
     f.p, f.rot, f.v, f.at, f.rest = s.p, s.rot, s.v, now, s.rest
 end
 
-local menuHooked = {}
+local menuHooked, hookTries = {}, {}
 local nextHookTry = 0
 local function tryMenuHooks(now)
     nextHookTry = now + 10
@@ -634,9 +637,11 @@ local function tryMenuHooks(now)
         if not menuHooked[path] then
             local okF, fn = pcall(StaticFindObject, path)
             if okF and ue.valid(fn) then                       -- the widget blueprint is loaded: hook it once
-                local ok = pcall(RegisterHook, path, function() menuAt = os.clock() end)
-                menuHooked[path] = true
-                ue.log((ok and "hooked " or "couldn't hook ") .. path:match("([^/]+)$"))
+                local ok, err = pcall(RegisterHook, path, function() menuAt = os.clock() end)
+                hookTries[path] = (hookTries[path] or 0) + 1
+                -- Retry a failed hook a few times (the widget may not be fully set up yet); log the real reason.
+                if ok or hookTries[path] >= 4 then menuHooked[path] = true end
+                ue.log((ok and "hooked " or ("couldn't hook (try " .. hookTries[path] .. "): " .. tostring(err) .. " ")) .. path:match("([^/]+)$"))
             end
         end
     end

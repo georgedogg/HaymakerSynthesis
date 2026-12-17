@@ -78,15 +78,19 @@ local function readCounts()
     return nil
 end
 
+-- Returns true once there is nothing left to restore (call again until it does: the settings object may not exist yet).
 function M.restoreAfterCrash()
     local fh = io.open(RESTORE, "r")
-    if not fh then return end
+    if not fh then return true end
     local e, f = fh:read("n", "n")
     fh:close()
-    if e and f and setCounts(e, f) then
+    if not (e and f) then os.remove(RESTORE) return true end
+    if setCounts(e, f) then
         os.remove(RESTORE)
         ue.log(string.format("restored the game's fighter counts (%d enemies, %d friends) from an earlier session", e, f))
+        return true
     end
+    return false
 end
 
 function M.applyAi(wantOff)

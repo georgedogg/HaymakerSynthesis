@@ -49,7 +49,10 @@ public class CombatTests
 
         Assert.Equal(HitVerdict.Duplicate, ca.Evaluate(1, Punch(1), 10_010).verdict);      // replayed claim id
         Assert.Equal(HitVerdict.Cooldown, ca.Evaluate(1, Punch(2), 10_050).verdict);       // same swing again
-        Assert.Equal(HitVerdict.Accepted, ca.Evaluate(1, Punch(3), 10_300).verdict);       // next swing
+        for (uint t = 1325; t <= 1600; t += 25)                                              // second swing, 300 ms later
+            ca.RecordPose(1, Body(Vector3.Zero, t, rightHand: new Vector3(52, 0, 160), rightVel: new Vector3(900, 0, 0)));
+        var next = Punch(3); next.AttackerTimeMs = 1600;
+        Assert.Equal(HitVerdict.Accepted, ca.Evaluate(1, next, 10_300).verdict);            // next swing
     }
 
     [Fact]
@@ -150,9 +153,13 @@ public class CombatTests
         ca3.RecordPose(1, Body(Vector3.Zero, 1300, rightHand: new Vector3(-150, 0, 120), rightVel: new Vector3(900, 0, 0), leftHand: new Vector3(-150, 0, 120)));
         far.AttackerTimeMs = 1300;
         Assert.Equal(HitVerdict.LimbNotThere, ca3.Evaluate(1, far, 10_000).verdict);
-        var (ca4, _, _) = Setup();
-        ca4.RecordPose(1, Body(Vector3.Zero, 1325, rightHand: new Vector3(52, 0, 160), rightVel: new Vector3(300, 0, 0)));
-        var silly = Punch(1, speed: 2000); silly.Limb = Limb.Weapon; silly.AttackerTimeMs = 1325;   // 300 cm/s hand can't swing a 20 m/s bat
+        var ca4 = new CombatAuthority(); ca4.AddPlayer(1); ca4.AddPlayer(2);
+        for (uint t = 1000; t <= 1300; t += 25)                 // the hand never moved faster than 300 cm/s around the impact
+        {
+            ca4.RecordPose(1, Body(Vector3.Zero, t, rightHand: new Vector3(52, 0, 160), rightVel: new Vector3(300, 0, 0)));
+            ca4.RecordPose(2, Body(new Vector3(60, 0, 0), t + 5000));
+        }
+        var silly = Punch(1, speed: 2000); silly.Limb = Limb.Weapon;   // 300 cm/s hand can't swing a 20 m/s bat
         Assert.Equal(HitVerdict.SpeedImplausible, ca4.Evaluate(1, silly, 10_000).verdict);
     }
 

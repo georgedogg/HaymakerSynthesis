@@ -68,6 +68,7 @@ local STREAMS_PER_TICK = 3
 local STATE_INTERVAL = 0.25
 local LIST_SCAN = 1.0             -- s between looks at the GameInstance combatant lists
 local DEEP_SCAN = 10.0            -- s between FindAllOf sweeps (walks every UObject: keep rare)
+local DEEP_SCAN_HOOKED = 45.0     -- once the spawn hook is in, FindAllOf is only a safety net
 local NEW_DELAY = 0.5             -- s after construction before a new enemy is inspected / (client) removed
 local MAX_ENEMIES = 60
 
@@ -82,7 +83,9 @@ local DAMAGE_PER_MAXHP = 1 / 100  -- host damage is on a 100 hp player scale; en
 local MIN_CLAIM_SPEED = 200
 local CLAIM_COOLDOWN = 0.25
 local CLAIM_REACH = 7
-local FAR_SKIP = 5000             -- cm: puppets farther than this from the camera only move as a whole
+local FAR_SKIP = 2500             -- cm: puppets farther than this from the camera only move as a whole
+local FAR_HZ = 10                 -- whole-actor moves per second for far puppets
+local FAR_BONES_EVERY = 6         -- ... and a full bone update every this many of those
 
 local errCount = 0
 local function logErr(what, err)
@@ -200,6 +203,8 @@ local function tryHook(now)
     ue.log(ok and "enemy spawn hook installed" or ("enemy spawn hook failed: " .. tostring(err)))
 end
 
+local function deepInterval() return hooked and DEEP_SCAN_HOOKED or DEEP_SCAN end
+
 local function drainFresh(now, out)
     if #fresh == 0 then return end
     local keep = {}
@@ -240,15 +245,19 @@ local function readCounts()
     if ok and type(e) == "number" and type(f) == "number" then return e, f end
 end
 
+-- Returns true once there is nothing left to restore (retried until the settings object exists).
 function M.restoreAfterCrash()
     local fh = io.open(RESTORE, "r")
-    if not fh then return end
+    if not fh then return true end
     local e, f = fh:read("n", "n")
     fh:close()
-    if e and f and setCounts(e, f) then
+    if not (e and f) then os.remove(RESTORE) return true end
+    if setCounts(e, f) then
         os.remove(RESTORE)
         ue.log(string.format("enemies: restored the game's fighter counts (%d enemies, %d friends) from an earlier session", e, f))
+        return true
     end
+    return false
 end
 
 local function applyCounts(wantOff)
@@ -273,7 +282,7 @@ end
 -- ================================================================== HOST
 
 local H = { byId = {}, byKey = {}, nextId = 1, nextList = 0, nextDeep = 0, nextGhost = 0, nextRetarget = 0, proxies = {} }
-local restoredCheck = false
+local restoredCheck, restoreRetryAt = false, 0
 
 local function allocId()
     for _ = 1, 65535 do
@@ -469,7 +478,7 @@ local function hostScan(now)
         for _, a in ipairs(listEnemies()) do found[#found + 1] = a end
     end
     if now >= H.nextDeep then
-        H.nextDeep = now + DEEP_SCAN
+        H.nextDeep = now + deepInterval()
         for _, a in ipairs(deepScan()) do found[#found + 1] = a end
     end
     drainFresh(now, found)
@@ -525,10 +534,18 @@ end
 
 -- Remote players as AI targets. Each gets an invisible BP_AITarget_C proxy at their feet; an enemy nearer to a remote player
 -- than to the host's pawn aims at that proxy (property "Target's AI Target"), otherwise it gets the pawn's own target back.
+local aiTargetRetryAt = 0
 local function proxyFor(rid)
     local p = H.proxies[rid]
     if ue.valid(p) then return p end
+    -- ue.find loads the asset on a miss: don't retry that every retarget pass.
+    if os.clock() < aiTargetRetryAt then return nil end
     local cls = ue.find(AITARGET_CLASS)
+    if not cls then
+        aiTargetRetryAt = os.clock() + 15
+        logRL("aitarget", "enemies: " .. AITARGET_CLASS .. " not found; enemies keep targeting the host", 60)
+        return nil
+    end
     p = cls and ue.spawn(cls, { X = 0, Y = 0, Z = -100000 })
     if p then
         pcall(function() p:SetActorHiddenInGame(true) end)
@@ -681,7 +698,39 @@ local function createMarker(info, at)
     return a
 end
 
+-- Attack previews come and go with every telegraphed strike: keep finished ones hidden and reuse them instead of
+-- spawning an actor + poseable components (a frame hitch in VR) each time.
+local GHOST_POOL_MAX = 6
+local ghostPool = {}                -- [look] = { puppet, ... }
+local function lookKey(info) return table.concat({ info.body or "", info.head or "", info.hair or "", info.mats or "" }, "|") end
+
+local function takeGhost(info, at)
+    local list = ghostPool[lookKey(info)]
+    while list and #list > 0 do
+        local p = table.remove(list)
+        if ue.valid(p.actor) and ue.valid(p.pm) then
+            p.id, p.info = info.id, info
+            p.farTick, p.farAt, p.lastRoot = nil, nil, nil
+            p.unhide = true                                    -- shown once its bones have the new pose
+            pcall(function() p.actor:K2_SetActorLocation(at, false, {}, true) end)
+            return p
+        end
+    end
+    return nil
+end
+
+local function clearGhostPool()
+    for _, list in pairs(ghostPool) do
+        for _, p in ipairs(list) do if p.actor then ue.destroy(p.actor) end end
+    end
+    ghostPool = {}
+end
+
 local function createPuppet(info, at)
+    if info.kind == 1 then
+        local g = takeGhost(info, at)
+        if g then return g end
+    end
     local p = { id = info.id, info = info, bones = {}, nextCreate = 0 }
     local body = ue.find(info.body)
     local cls = ue.find(ACTOR_CLASS, false)
@@ -729,8 +778,19 @@ local function createPuppet(info, at)
     return p
 end
 
-local function destroyPuppet(p)
-    if p and p.actor then ue.destroy(p.actor) end
+local function destroyPuppet(p, final)
+    if not p then return end
+    if not final and p.info and p.info.kind == 1 and not p.marker and ue.valid(p.actor) and ue.valid(p.pm) then
+        local k = lookKey(p.info)
+        local list = ghostPool[k] or {}
+        if #list < GHOST_POOL_MAX then
+            pcall(function() p.actor:SetActorHiddenInGame(true) end)
+            list[#list + 1] = p
+            ghostPool[k] = list
+            return
+        end
+    end
+    if p.actor then ue.destroy(p.actor) end
 end
 
 local function qmul(w1, x1, y1, z1, w2, x2, y2, z2)
@@ -739,7 +799,7 @@ local function qmul(w1, x1, y1, z1, w2, x2, y2, z2)
 end
 
 -- Place the actor and set every streamed bone (world space, parents first). `pose` = numbers from the EN line.
-local function applyPose(p, pose, now)
+local function applyPose(p, pose, now, rootOnly)
     local a = p.actor
     if not ue.valid(a) then return false end
     local rr = ue.quat2rot(pose.q[1], pose.q[2], pose.q[3], pose.q[4])
@@ -750,18 +810,30 @@ local function applyPose(p, pose, now)
         if b0 then a:K2_SetActorLocationAndRotation({ X = b0[1], Y = b0[2], Z = b0[3] }, { Pitch = 0, Yaw = rr.Yaw, Roll = 0 }, false, {}, true) end
         return true
     end
-    -- far away: the whole puppet moved, skip the 17 bone calls
-    if p.farSkip and p.farSkip > 0 then p.farSkip = p.farSkip - 1 end
+    if rootOnly then return true end                                   -- far away: the whole puppet moved, skip the bone calls
     local pm = p.pm
     if not ue.valid(pm) then return false end
+    -- One transform table per puppet, refilled per bone (UE4SS copies it into an FTransform on each call):
+    -- no garbage per bone per frame.
+    local xf = p.xf
+    if not xf then
+        xf = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = 0, Y = 0, Z = 0 }, Scale3D = { X = 1, Y = 1, Z = 1 } }
+        p.xf = xf
+    end
     local s = p.info.scale
-    local scale3 = { X = s, Y = s, Z = s }
+    local rot, tr, sc = xf.Rotation, xf.Translation, xf.Scale3D
+    sc.X, sc.Y, sc.Z = s, s, s
     for i = 0, #BONES - 1 do
         local b = pose.bones[i]
         if b then
-            local xf = { Rotation = { X = b[4], Y = b[5], Z = b[6], W = b[7] }, Translation = { X = b[1], Y = b[2], Z = b[3] }, Scale3D = scale3 }
+            rot.X, rot.Y, rot.Z, rot.W = b[4], b[5], b[6], b[7]
+            tr.X, tr.Y, tr.Z = b[1], b[2], b[3]
             pm:SetBoneTransformByName(bname(i), xf, 0)                  -- EBoneSpaces::WorldSpace
         end
+    end
+    if p.unhide then
+        p.unhide = nil
+        pcall(function() a:SetActorHiddenInGame(false) end)
     end
     return true
 end
@@ -814,6 +886,8 @@ function M.onDestroy(t)
     C.pose[id] = nil
     destroyPuppet(C.puppets[id])
     C.puppets[id] = nil
+    C.nextCreate[id] = nil                                          -- ids cycle through 65535: don't keep per-id state
+    for limb = 0, 5 do C.claimAt[id .. ":" .. limb] = nil end
     C.tips = {}
 end
 
@@ -824,7 +898,7 @@ local function sweepLocal(now)
         for _, a in ipairs(listEnemies()) do victims[#victims + 1] = a end
     end
     if now >= C.nextDeep then
-        C.nextDeep = now + DEEP_SCAN
+        C.nextDeep = now + deepInterval()
         for _, a in ipairs(deepScan()) do victims[#victims + 1] = a end
     end
     drainFresh(now, victims)
@@ -861,15 +935,21 @@ local function clientTick(now, sameMap)
         else
             local pose = C.pose[id]
             if pose and pose.fresh then
-                pose.fresh = false
                 local far = false
                 if cam and pose.root[1] then
                     local dx, dy = pose.root[1] - cam.X, pose.root[2] - cam.Y
                     far = dx * dx + dy * dy > FAR_SKIP * FAR_SKIP
                 end
-                if far then p.farTick = (p.farTick or 0) + 1 end
-                if not far or p.farTick % 6 == 0 then
-                    local ok, err = pcall(applyPose, p, pose, now)
+                if not far then
+                    pose.fresh = false
+                    local ok, err = pcall(applyPose, p, pose, now, false)
+                    if not ok then logErr("pose", err) end
+                elseif now - (p.farAt or 0) >= 1 / FAR_HZ then
+                    -- Far puppets: move the actor at FAR_HZ, pose the bones only every FAR_BONES_EVERY moves.
+                    pose.fresh = false
+                    p.farAt = now
+                    p.farTick = (p.farTick or 0) + 1
+                    local ok, err = pcall(applyPose, p, pose, now, p.farTick % FAR_BONES_EVERY ~= 1)
                     if not ok then logErr("pose", err) end
                 end
             end
@@ -992,13 +1072,16 @@ end
 local mode = nil          -- nil / "host" / "client"
 
 local function clearHost()
+    -- Tell the sidecar these are gone: an announce that raced the map change would otherwise leave an immortal puppet.
+    if mode == "host" then for id in pairs(H.byId) do net.send("ED " .. id) end end
     H.byId, H.byKey, H.count, H.nextList, H.nextDeep, H.nextGhost = {}, {}, 0, 0, 0, 0
     for _, p in pairs(H.proxies) do ue.destroy(p) end
     H.proxies = {}
 end
 
 local function clearClient()
-    for _, p in pairs(C.puppets) do destroyPuppet(p) end
+    for _, p in pairs(C.puppets) do destroyPuppet(p, true) end
+    clearGhostPool()
     C.info, C.puppets, C.pose, C.nextCreate, C.claimAt, C.tips = {}, {}, {}, {}, {}, {}
     C.nextSweep, C.nextDeep = 0, 0
 end
@@ -1013,7 +1096,10 @@ end
 -- inSession: joined or hosting; sameMap: we're on the session's map (items/avatars use the same flag).
 function M.tick(inSes, sameMap)
     local now = os.clock()
-    if not restoredCheck and ue.valid(ue.gi()) then restoredCheck = true M.restoreAfterCrash() end
+    if not restoredCheck and ue.valid(ue.gi()) and now >= restoreRetryAt then
+        restoreRetryAt = now + 2
+        restoredCheck = M.restoreAfterCrash()
+    end
     tryHook(now)
     local wantShared = inSes and (net.gameMode == 0 or net.aiFighters)
     local want = nil

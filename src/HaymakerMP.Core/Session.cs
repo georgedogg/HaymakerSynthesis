@@ -73,6 +73,17 @@ public sealed class GameSession : IDisposable
     readonly Dictionary<ushort, EnemyPose> _outEnemy = new();     // host: newest pose per enemy waiting to go out
     double _lastEnemySent;
     double _lastMatchSent = -1e9;
+    // Host: connections that haven't said Hello yet (dropped after HelloTimeoutMs) and rejected ones to close once the
+    // Reject message has had time to arrive. Without this a silent or rejected peer holds a transport slot forever (Steam).
+    readonly Dictionary<int, double> _pendingConns = new();
+    readonly Dictionary<int, double> _kickAt = new();
+    public int HelloTimeoutMs { get; set; } = 10_000;
+    // Host: hit claims wait here until the attacker's pose stream covers the moment of impact. The claim travels
+    // reliably and can overtake the unreliable pose that shows the punch; evaluating at once would rewind to a pose
+    // 25+ ms old and reject real hits as LimbNotThere / SpeedImplausible.
+    readonly Dictionary<byte, Queue<PendingClaim>> _claimQueue = new();
+    public int MaxClaimWaitMs { get; set; } = 150;
+    sealed record PendingClaim(HitClaim Claim, ushort EnemyId, bool IsEnemy, double ReceivedMs);
 
     GameSession(ITransport t, bool host, ServerSettings settings, string localName, byte[]? passwordHash)
     {
@@ -131,7 +142,7 @@ public sealed class GameSession : IDisposable
     {
         c.ClaimId = ++_claimSeq;
         c.AttackerTimeMs = (uint)NowMs;
-        if (IsHost) HandleClaim(0, c);
+        if (IsHost) QueueClaim(0, c, 0, false);
         else if (IsActive) { var w = Protocol.Begin(Msg.HitClaim); c.Write(w); _transport.Send(_hostConn, w.Span, Channel.Reliable); }
     }
 
@@ -147,12 +158,22 @@ public sealed class GameSession : IDisposable
         }
     }
 
+    void ClearMapState()
+    {
+        _objects.Clear(); _outObj.Clear(); _inObj.Clear();
+        _enemies.Clear(); _outEnemy.Clear();
+        _claimQueue.Clear();
+        _localPose = null;
+        foreach (var player in _players.Values) player.Buffer.ClearSamples();
+        if (Combat != null)
+            foreach (var fighter in Combat.Players.Values) fighter.History.Clear();
+    }
+
     public void ChangeMap(string map)
     {
         if (!IsHost || string.IsNullOrWhiteSpace(map)) return;
         Settings.Map = map;
-        _objects.Clear(); _outObj.Clear();        // items belong to the map they were in
-        _enemies.Clear(); _outEnemy.Clear();      // so do the enemies; the game bridge announces the new map's
+        ClearMapState();
         var w = Protocol.Begin(Msg.MapChange); w.Str(map, 64);
         Broadcast(w, Channel.Reliable);
         _events.Enqueue(new(SessionEventKind.MapChange, Text: map));
@@ -202,6 +223,7 @@ public sealed class GameSession : IDisposable
     public void PublishObjectState(ObjState st)
     {
         if (!IsActive || !_objects.TryGetValue(st.Id, out var o)) return;
+        if (IsHost && HeldByOther(o, LocalId, NowMs)) return;   // a client grabbed it first: the host's copy follows theirs
         o.Last = st; o.Authority = LocalId; o.LastUpdateMs = NowMs;
         _outObj[st.Id] = st;
     }
@@ -231,7 +253,9 @@ public sealed class GameSession : IDisposable
     {
         if (_objects.TryGetValue(o.Id, out var existing))
         {
-            // Second announce of the same map item (two players grabbed it): keep one record, newest mover controls it.
+            // Second announce of the same map item (two players touched it): keep one record. If the first one is
+            // holding it they keep it (nothing is relayed); otherwise the newest mover controls it.
+            if (HeldByOther(existing, sender, NowMs)) return false;
             existing.Authority = sender; existing.Last = o.Last; existing.LastUpdateMs = NowMs;
             return true;
         }
@@ -242,11 +266,21 @@ public sealed class GameSession : IDisposable
         return true;
     }
 
-    /// <summary>A held object can't be taken over by someone who isn't holding it.</summary>
+    /// <summary>How long a holder's claim lasts without updates (a dropped connection releases it).</summary>
+    public const int HeldLockMs = 400;
+
+    /// <summary>Someone other than <paramref name="sender"/> is holding the object right now.</summary>
+    static bool HeldByOther(NetObject o, byte sender, double now) =>
+        o.Authority != sender && (o.Last.Flags & ObjFlags.Held) != 0 && now - o.LastUpdateMs < HeldLockMs;
+
+    /// <summary>
+    /// While one player holds an object nobody else can take it over, not even by grabbing it too: the first
+    /// holder keeps it until they let go, so two players grabbing the same item converge on one holder for
+    /// everyone (the other player's copy follows the holder as soon as they release theirs).
+    /// </summary>
     bool AcceptState(NetObject o, byte sender, ObjState st, double now)
     {
-        if (o.Authority != sender && (o.Last.Flags & ObjFlags.Held) != 0 && (st.Flags & ObjFlags.Held) == 0 && now - o.LastUpdateMs < 400)
-            return false;
+        if (HeldByOther(o, sender, now)) return false;
         o.Last = st; o.Authority = sender; o.LastUpdateMs = now;
         return true;
     }
@@ -327,7 +361,7 @@ public sealed class GameSession : IDisposable
     {
         c.ClaimId = ++_claimSeq;
         c.AttackerTimeMs = (uint)NowMs;
-        if (IsHost) HandleEnemyClaim(0, enemyId, c);
+        if (IsHost) QueueClaim(0, c, enemyId, true);
         else if (IsActive)
         {
             var w = Protocol.Begin(Msg.EnemyHit); w.U16(enemyId); c.Write(w);
@@ -373,8 +407,7 @@ public sealed class GameSession : IDisposable
 
     void FlushEnemyPoses(double now)
     {
-        if (_outEnemy.Count == 0 || now - _lastEnemySent < 1000.0 / EnemySendHz) return;
-        _lastEnemySent = now;
+        if (_outEnemy.Count == 0 || !Due(ref _lastEnemySent, now, EnemySendHz)) return;
         foreach (var p in _outEnemy.Values)
         {
             p.TimeMs = (uint)now;                                                // stamp at send time
@@ -395,8 +428,10 @@ public sealed class GameSession : IDisposable
             {
                 case TransportEventKind.Connected:
                     if (!IsHost && ev.Conn == _hostConn) SendHello();
+                    else if (IsHost && !_connToPlayer.ContainsKey(ev.Conn)) _pendingConns[ev.Conn] = now;
                     break;
                 case TransportEventKind.Disconnected:
+                    _pendingConns.Remove(ev.Conn); _kickAt.Remove(ev.Conn);
                     OnDisconnected(ev.Conn, ev.Reason ?? "disconnected");
                     break;
                 case TransportEventKind.Data:
@@ -406,9 +441,8 @@ public sealed class GameSession : IDisposable
             }
         }
 
-        if (_localPose != null && IsActive && now - _lastPoseSent >= 1000.0 / PoseSendHz)
+        if (_localPose != null && IsActive && Due(ref _lastPoseSent, now, PoseSendHz))
         {
-            _lastPoseSent = now;
             _localPose.Seq = ++_poseSeq;
             _localPose.TimeMs = (uint)now;   // stamp at send time; the bridge always hands us the newest pose
             var w = Protocol.Begin(Msg.Pose);
@@ -425,9 +459,8 @@ public sealed class GameSession : IDisposable
             }
         }
 
-        if (_outObj.Count > 0 && IsActive && now - _lastObjSent >= 1000.0 / ObjSendHz)
+        if (_outObj.Count > 0 && IsActive && Due(ref _lastObjSent, now, ObjSendHz))
         {
-            _lastObjSent = now;
             SendObjStates(_outObj.Values, LocalId, except: -1);
             _outObj.Clear();
         }
@@ -436,6 +469,8 @@ public sealed class GameSession : IDisposable
 
         if (IsHost)
         {
+            ProcessClaims(now);
+            HousekeepConnections(now);
             foreach (var s in Combat!.Tick(now))
             {
                 if (_players.TryGetValue(s.Id, out var rp)) { rp.Health = s.Health; rp.Posture = s.Posture; }
@@ -499,19 +534,19 @@ public sealed class GameSession : IDisposable
             {
                 var pose = PoseCodec.Read(ref r);
                 var p = _players[id];
-                p.Buffer.Add(pose, NowMs);
+                if (!p.Buffer.Add(pose, NowMs)) break;
                 Combat!.RecordPose(id, pose);
                 var w = Protocol.Begin(Msg.Pose); w.U8(id); PoseCodec.Write(w, pose);
                 Broadcast(w, Channel.Unreliable, except: conn);
                 break;
             }
             case Msg.HitClaim:
-                HandleClaim(id, HitClaim.Read(ref r));
+                QueueClaim(id, HitClaim.Read(ref r), 0, false);
                 break;
             case Msg.EnemyHit:
             {
                 ushort eid = r.U16();
-                HandleEnemyClaim(id, eid, HitClaim.Read(ref r));
+                QueueClaim(id, HitClaim.Read(ref r), eid, true);
                 break;
             }
             case Msg.MapRequest:
@@ -574,9 +609,12 @@ public sealed class GameSession : IDisposable
         {
             var w = Protocol.Begin(Msg.Reject); w.Str(reject, 200);
             _transport.Send(conn, w.Span, Channel.Reliable);
-            return; // the client disconnects itself on Reject; transport timeout cleans up otherwise
+            _pendingConns.Remove(conn);
+            _kickAt[conn] = NowMs + 2000;   // the client disconnects itself on Reject; close it ourselves if it doesn't
+            return;
         }
         if (_connToPlayer.ContainsKey(conn)) return;
+        _pendingConns.Remove(conn);
         byte id = 1;
         while (_players.ContainsKey(id)) id++;
         var rp = new RemotePlayer { Id = id, Name = name, Conn = conn, Health = Settings.StartHealth };
@@ -612,6 +650,49 @@ public sealed class GameSession : IDisposable
             Match.AddPlayer(id);
             var m = Protocol.Begin(Msg.Match); Match.State.Write(m);
             _transport.Send(conn, m.Span, Channel.Reliable);
+        }
+    }
+
+    /// <summary>Steady send pacing: keeps the average rate at <paramref name="hz"/> even when the loop wakes late.</summary>
+    static bool Due(ref double last, double now, int hz)
+    {
+        double interval = 1000.0 / Math.Max(1, hz);
+        if (now - last < interval) return false;
+        last = Math.Max(last + interval, now - interval);
+        return true;
+    }
+
+    void HousekeepConnections(double now)
+    {
+        foreach (var (conn, since) in _pendingConns.ToArray())
+            if (now - since > HelloTimeoutMs) { _pendingConns.Remove(conn); _transport.Disconnect(conn, "no hello"); }
+        foreach (var (conn, at) in _kickAt.ToArray())
+            if (now >= at) { _kickAt.Remove(conn); _transport.Disconnect(conn, "rejected"); }
+    }
+
+    void QueueClaim(byte attacker, HitClaim c, ushort enemyId, bool isEnemy)
+    {
+        if (!_claimQueue.TryGetValue(attacker, out var q)) _claimQueue[attacker] = q = new Queue<PendingClaim>();
+        if (q.Count >= 64) return;                                   // flood guard
+        q.Enqueue(new PendingClaim(c, enemyId, isEnemy, NowMs));
+        ProcessClaims(NowMs);
+    }
+
+    /// <summary>Evaluate queued claims in order, each once the attacker's poses reach its time (or it has waited long enough).</summary>
+    void ProcessClaims(double now)
+    {
+        foreach (var (attacker, q) in _claimQueue)
+        {
+            while (q.Count > 0)
+            {
+                var pc = q.Peek();
+                var latest = Combat!.Players.TryGetValue(attacker, out var st) ? st.History.Latest : null;
+                bool covered = latest != null && unchecked((int)(latest.TimeMs - pc.Claim.AttackerTimeMs)) >= 0;
+                if (!covered && now - pc.ReceivedMs < MaxClaimWaitMs) break;
+                q.Dequeue();
+                if (pc.IsEnemy) HandleEnemyClaim(attacker, pc.EnemyId, pc.Claim);
+                else HandleClaim(attacker, pc.Claim);
+            }
         }
     }
 
@@ -727,7 +808,7 @@ public sealed class GameSession : IDisposable
             case Msg.MapChange:
             {
                 Settings.Map = r.Str();
-                _objects.Clear(); _outObj.Clear(); _enemies.Clear();
+                ClearMapState();
                 _events.Enqueue(new(SessionEventKind.MapChange, Text: Settings.Map));
                 break;
             }
@@ -809,10 +890,20 @@ public sealed class GameSession : IDisposable
         }
         if (!_connToPlayer.Remove(conn, out var id)) return;
         Combat!.RemovePlayer(id);
+        _claimQueue.Remove(id);
         var w = Protocol.Begin(Msg.PlayerLeft); w.U8(id); w.Str(reason, 128);
         Broadcast(w, Channel.Reliable);
         _events.Enqueue(new(SessionEventKind.PlayerLeft, id, reason));
         _players.Remove(id);
+        // Items the leaver spawned go with them: otherwise they stay on every screen until the map changes and still
+        // count toward the per-player cap of whoever gets this id next. Map items they moved stay where they are.
+        foreach (var o in _objects.Values.Where(o => o.Kind == ObjKind.Spawned && o.Creator == id).ToList())
+        {
+            _objects.Remove(o.Id); _outObj.Remove(o.Id);
+            var d = Protocol.Begin(Msg.ObjDestroy); d.U32(o.Id);
+            Broadcast(d, Channel.Reliable);
+            _events.Enqueue(new(SessionEventKind.ObjectDestroyed, id, ObjId: o.Id));
+        }
         if (Match != null) { var a = new MatchActions(); Match.RemovePlayer(id, NowMs, a); ApplyMatch(a, NowMs); }
     }
 

@@ -103,7 +103,7 @@ def check(cond, msg):
 failed = False
 host, cli = Game("host"), Game("client")
 try:
-    host.frame("HOST Harness%20Arena 4 secret 0 1 1 LvHotelLobby 5 27790")
+    host.frame("HOST Harness%20Arena 4 secret 3 1 1 LvHotelLobby 5 27790")
     check(any(e[1] == "HOSTING" for e in host.events), "host started")
     pump([host], 0.5)
     check(host.status[1] == "host", f"host state = {host.status[1]}")
@@ -159,9 +159,20 @@ try:
     pump([host, cli], 0.5)
     check(host.me and float(host.me[1]) < 100, f"host health now {host.me[1] if host.me else '?'}")
 
+    for dest in ("LvOctagon", "LvHotelLobby"):
+        host.frame("MAP " + dest)
+        check(pump([host, cli], 3, until=lambda: cli.status[6] == dest), "follow host to " + dest)
+        pump([host, cli], 0.25)
+        check(not cli.remotes and not host.remotes, "no old poses during travel")
+        cli.frame(pose(100, 0, 0))
+        host.frame(pose(0, 0, 0))
+        check(pump([host, cli], 2, until=lambda: cid in host.remotes and 0 in cli.remotes), "poses resume")
+
     cli.frame("LEAVE")
     pump([host, cli], 2, until=lambda: host.status[4] == "1")
     check(host.status[4] == "1", "host sees client leave")
+    cli.frame(f"JOIN {addr} secret Harness%20Arena")
+    check(pump([host, cli], 4, until=lambda: cli.status[1] == "client" and host.status[4] == "2"), "rejoin")
 finally:
     host.close(); cli.close()
 print("RESULT:", "FAIL" if failed else "ALL PASS")

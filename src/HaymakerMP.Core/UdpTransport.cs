@@ -17,6 +17,8 @@ public sealed class UdpTransport : ITransport
     public int TimeoutMs { get; set; } = 10_000;
     public int ConnectTimeoutMs { get; set; } = 6_000;
     public int MaxPeers { get; set; } = 16;
+    /// <summary>Reliable messages further ahead of the next expected one are not buffered (bounds memory per peer).</summary>
+    const int ReceiveWindow = 1024;
     /// <summary>Test hooks: drop this % of outgoing datagrams / delay them.</summary>
     public double SimulatedLossPercent { get; set; }
     public int SimulatedLatencyMs { get; set; }
@@ -27,7 +29,7 @@ public sealed class UdpTransport : ITransport
     readonly Dictionary<EndPoint, Peer> _byEp = new();
     readonly List<TransportEvent> _events = new();
     readonly List<(double at, byte[] data, EndPoint ep)> _delayed = new();
-    readonly byte[] _rx = new byte[2048];
+    readonly byte[] _rx = new byte[65536];                   // max UDP payload: an oversized datagram must not stall the receive loop
     bool _listening;
     int _nextId = 1;
     double _now;
@@ -48,9 +50,19 @@ public sealed class UdpTransport : ITransport
         public bool Connected; public bool Outgoing;
         public double Created, LastRecv, LastSend, LastPing, LastConnectTry;
         public ushort NextRelSeq, ExpectSeq;
-        public readonly Dictionary<ushort, (byte[] pkt, double first, double last)> Unacked = new();
+        public readonly Dictionary<ushort, (byte[] pkt, double first, double last, int tries)> Unacked = new();
         public readonly Dictionary<ushort, byte[]> OutOfOrder = new();
-        public double Rtt = 100; public long Sent, Retransmits, BytesSent, BytesRecv;
+        public double Rtt = 100, RttVar = 50; public bool HasRtt;
+        public long Sent, Retransmits, BytesSent, BytesRecv;
+        /// <summary>RFC 6298 retransmission timeout (before per-packet backoff).</summary>
+        public double Rto => Math.Clamp(Rtt + 4 * RttVar, 40, 600);
+        public void RttSample(double ms)
+        {
+            if (ms < 0 || ms > 5000) return;
+            if (!HasRtt) { Rtt = ms; RttVar = ms / 2; HasRtt = true; return; }
+            RttVar = RttVar * 0.75 + Math.Abs(Rtt - ms) * 0.25;
+            Rtt = Rtt * 0.875 + ms * 0.125;
+        }
     }
 
     public void Listen() => _listening = true;
@@ -83,7 +95,7 @@ public sealed class UdpTransport : ITransport
             ushort seq = p.NextRelSeq++;
             w.U16(seq); w.Bytes(data);
             var pkt = w.ToArray();
-            p.Unacked[seq] = (pkt, _now, _now);
+            p.Unacked[seq] = (pkt, _now, _now, 0);
             Raw(p, pkt);
         }
         else { w.Bytes(data); Raw(p, w.ToArray()); }
@@ -118,6 +130,7 @@ public sealed class UdpTransport : ITransport
                 if (_sock.Available == 0) break;
                 n = _sock.ReceiveFrom(_rx, ref from);
             }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.MessageSize or SocketError.ConnectionReset) { continue; }
             catch (SocketException) { break; }
             try { Handle(_rx.AsSpan(0, n), from); }
             catch (WireException) { /* malformed datagram: ignore */ }
@@ -171,8 +184,9 @@ public sealed class UdpTransport : ITransport
             case Pkt.Rel:
             {
                 ushort seq = r.U16();
-                var ack = Header(Pkt.Ack, p.Token); ack.U16(seq); Raw(p, ack.ToArray());
                 short ahead = (short)(seq - p.ExpectSeq);
+                if (ahead >= ReceiveWindow) break;                      // too far ahead: no ack, so the sender retransmits it later
+                var ack = Header(Pkt.Ack, p.Token); ack.U16(seq); Raw(p, ack.ToArray());   // also re-ack duplicates (their ack was lost)
                 if (ahead < 0) break;                                   // duplicate
                 var payload = r.Bytes(r.Remaining).ToArray();
                 if (ahead > 0) { p.OutOfOrder.TryAdd(seq, payload); break; }
@@ -183,16 +197,15 @@ public sealed class UdpTransport : ITransport
             case Pkt.Ack:
             {
                 ushort seq = r.U16();
-                if (p.Unacked.Remove(seq, out var u) && u.first == u.last)
-                    p.Rtt = p.Rtt * 0.875 + (_now - u.first) * 0.125;  // Karn: only un-retransmitted samples
+                if (p.Unacked.Remove(seq, out var u) && u.tries == 0)
+                    p.RttSample(_now - u.first);                         // Karn: only un-retransmitted samples
                 break;
             }
             case Pkt.Ping:
             { var w = Header(Pkt.Pong, p.Token); w.U32(r.U32()); Raw(p, w.ToArray()); break; }
             case Pkt.Pong:
             {
-                double sample = (uint)_now - r.U32();
-                if (sample >= 0 && sample < 5000) p.Rtt = p.Rtt * 0.875 + sample * 0.125;
+                p.RttSample(unchecked((uint)_now - r.U32()));
                 break;
             }
             case Pkt.Bye:
@@ -218,11 +231,14 @@ public sealed class UdpTransport : ITransport
                 continue;
             }
             if (_now - p.LastRecv > TimeoutMs) { Drop(p, "timed out", true); continue; }
-            double rto = Math.Clamp(p.Rtt * 2, 60, 1000);
+            double rto = p.Rto;
             foreach (var (seq, u) in p.Unacked.ToArray())
             {
                 if (_now - u.first > TimeoutMs) { Drop(p, "reliable delivery failed", true); goto next; }
-                if (_now - u.last > rto) { p.Unacked[seq] = (u.pkt, u.first, _now); p.Retransmits++; Raw(p, u.pkt); }
+                // Gentle linear backoff (1x, 1.5x, 2x, ... capped 3x): a lossy link isn't flooded with copies, but a
+                // twice-lost hit claim still arrives within a few hundred ms (exponential backoff made it seconds).
+                if (_now - u.last > rto * Math.Min(1 + 0.5 * u.tries, 3))
+                { p.Unacked[seq] = (u.pkt, u.first, _now, u.tries + 1); p.Retransmits++; Raw(p, u.pkt); }
             }
             if (_now - p.LastPing > 1000)
             {

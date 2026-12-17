@@ -200,6 +200,13 @@ local function scan()
                             -- the game's own Construct/UpdateTextBox may rewrite our text right after AddChild
                             for _, b in ipairs(rec.btns) do setLabel(b, rec.scans <= 3) end
                         else
+                            -- Rebuilding: take out whatever is left of our old buttons first, or the menu ends up
+                            -- with two sets of them.
+                            if rec then
+                                for _, b in ipairs(rec.btns) do
+                                    if ue.valid(b.w) then pcall(function() b.w:RemoveFromParent() end) end
+                                end
+                            end
                             records[name] = nil
                             local ok, r = pcall(inject, mw, target)
                             if ok and r then

@@ -1,4 +1,4 @@
-# HaymakerMP 0.4.0: multiplayer PvP for Haymaker (PCVR)
+# HaymakerMP 0.4.1: multiplayer PvP for Haymaker (PCVR)
 
 HaymakerMP adds player-hosted multiplayer to Haymaker (Steam app 2855020). One player hosts a listen server from inside the game. Friends then join through the in-VR server browser: over LAN, over the internet through Steam (no port forwarding), or by direct IP.
 
@@ -184,6 +184,11 @@ in the map are shared the same way once picked up. Items are cleared when the ma
 - The MMA on-screen text, corner teleport and whether the Octagon really spawns no AI with the count at 0 — they need
   a headset (no player body without one). Corners are 1.5 m either side of where you entered the map, not marked
   positions in the cage.
+
+**0.4.1** improves movement on jittery connections and rejects outdated poses during hit checks.
+Changing maps clears queued hits and old poses. Hosts can return to the starting map using the game menu.
+All players need 0.4.1 to play together. Two local sidecars passed travel and rejoin tests.
+A two-headset session remains unverified.
 
 **0.4.0:** "Host Online" and "Online Servers" buttons in the game's own Home menu; the host just picks maps in the
 game as normal and everyone follows; other players use the game's own character model; the host's enemies are shared

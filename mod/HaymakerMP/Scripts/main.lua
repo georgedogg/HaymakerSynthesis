@@ -1,7 +1,7 @@
 -- HaymakerMP: player-hosted multiplayer PvP for Haymaker (UE4SS Lua bridge).
 -- Game thread work only: read the local VR pose, exchange one frame with the networking sidecar,
 -- drive remote avatars, detect strikes, apply authoritative damage, run the VR menu.
-MOD_VERSION = "0.4.0"
+MOD_VERSION = "0.4.1"
 local src = debug.getinfo(1, "S").source:gsub("^@", ""):gsub("\\", "/")
 MOD_DIR = src:match("^(.*/)Scripts/[^/]+$") or "Mods/HaymakerMP/"
 

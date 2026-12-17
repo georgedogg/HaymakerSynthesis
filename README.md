@@ -1,5 +1,9 @@
 # HaymakerSynthesis — multiplayer PvP for Haymaker (PCVR)
 
+[![Watching](https://img.shields.io/github/watchers/georgedogg/HaymakerSynthesis?style=flat&label=Watching&color=0969da)](https://github.com/georgedogg/HaymakerSynthesis/watchers)
+[![Forks](https://img.shields.io/github/forks/georgedogg/HaymakerSynthesis?style=flat&label=Forks&color=8250df)](https://github.com/georgedogg/HaymakerSynthesis/forks)
+[![Stars](https://img.shields.io/github/stars/georgedogg/HaymakerSynthesis?style=flat&label=Stars&color=bf8700)](https://github.com/georgedogg/HaymakerSynthesis/stargazers)
+
 An unofficial mod that adds **player-hosted online multiplayer** to [Haymaker](https://store.steampowered.com/app/2855020/)
 on Steam. One player hosts from inside the game; friends join from an in-VR server browser and fight each other with
 their real fists and the game's weapons.

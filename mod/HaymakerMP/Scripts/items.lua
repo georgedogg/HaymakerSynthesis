@@ -257,7 +257,11 @@ local function grabbedActor(hand)
     if ue.valid(a) and not isPawnOrHand(a) then return a end
 end
 
-local function heldActors()
+local function locked(e, now)
+    return e and e.follow and e.follow.held and now - e.follow.at < STALE
+end
+
+local function heldActors(now)
     local held = {}
     local pawn = ue.pawn()
     if not pawn then return held end
@@ -268,7 +272,17 @@ local function heldActors()
                 local a = grabbedActor(hand)
                 if a then
                     local k = key(a)
-                    if k then held[k] = a end
+                    local e = k and M.byActor[k]
+                    if locked(e, now) then
+                        -- Release only this contested grip. Both hands may be on the same weapon.
+                        e.releaseAt = e.releaseAt or {}
+                        if now >= (e.releaseAt[h] or 0) then
+                            e.releaseAt[h] = now + 0.10
+                            local ok, err = pcall(function() hand:Release() end)
+                            if not ok then logErr("release contested grip", err) end
+                            setPhysics(e, false)
+                        end
+                    elseif k then held[k] = a end
                 end
             end
         end)
@@ -314,9 +328,8 @@ local function adopt(a, spawnedHere, notHeld)
     elseif mother then
         local mn, cp = shortName(mother), classPath(a)
         if not (mn and cp) then return nil end
-        -- "#<player>-<n>": each player numbers their own spawner items, so two players taking items from the same
-        -- spawner never produce the same id (the remote side only reads the part before "#").
-        local base = worldName(mother) .. ":" .. mn .. ">" .. cp .. "#" .. tostring(net.localId or 0) .. "-"
+        -- A simultaneous first grab at the same map spawner must use the same network ID.
+        local base = worldName(mother) .. ":" .. mn .. ">" .. cp .. "#"
         local n = 1
         ref = base .. n
         while M.byId[levelId(ref)] or waiting[levelId(ref)] or M.gone[levelId(ref)] do n = n + 1 ref = base .. n end
@@ -426,7 +439,7 @@ local function create(w, now)
     if other then unregister(other) end
     local e = register(w.id, a, w.kind, w.ref, w.creator)
     e.proxy = proxy
-    e.follow = { p = w.p, rot = w.rot, v = w.v, at = w.at, rest = w.rest }
+    e.follow = { p = w.p, rot = w.rot, v = w.v, at = w.at, rest = w.rest, held = w.held }
     setPhysics(e, false)
     ue.log(string.format("shared item #%d from player %d: %s", w.id, w.creator or -1, w.ref:match("[^/.]+$") or w.ref))
     if w.rest then release(e, e.follow) end                   -- at rest: place it and let local physics hold it
@@ -480,7 +493,7 @@ end
 function M.clearMine()
     local n = 0
     for _, e in pairs(M.byId) do
-        if e.mine then
+        if e.mine and not locked(e, os.clock()) then
             if inSession() then net.send("OD " .. e.id) end
             ue.destroy(e.actor)
             unregister(e)
@@ -538,6 +551,7 @@ end
 
 -- We moved a tracked map object that was at rest here: take control again and stream it.
 function M.claim(e)
+    if locked(e, os.clock()) then return end
     if e.follow then e.follow = nil setPhysics(e, true) end
     e.localAuth = true
     e.still = 0
@@ -577,16 +591,16 @@ function M.onAnnounce(t)
     local e = M.byId[id]
     if e and ue.valid(e.actor) then
         -- Someone else took an item we already track (e.g. a map item we both touched).
-        if e.localAuth and e.heldHere then return end           -- we're holding it: the host keeps the first holder
-        e.localAuth = false
+        if e.heldHere and not s.held then return end
+        e.localAuth, e.heldHere = false, false
         if not e.follow then setPhysics(e, false) end
-        e.follow = { p = s.p, rot = s.rot, v = s.v, at = now, rest = s.rest }
+        e.follow = { p = s.p, rot = s.rot, v = s.v, at = now, rest = s.rest, held = s.held }
         return
     end
     if e then unregister(e) end
     -- Created from tick once this map is loaded, so items never land on a level that isn't there yet.
     waiting[id] = { id = id, creator = creator, kind = kind, ref = ref, p = s.p, rot = s.rot, v = s.v,
-                    rest = s.rest, at = now, since = now }
+                    rest = s.rest, held = s.held, at = now, since = now }
 end
 
 function M.onDestroy(t)
@@ -615,17 +629,19 @@ function M.onState(t)
     end
     if w then
         w.p, w.rot, w.v, w.rest, w.at = s.p, s.rot, s.v, s.rest, now
+        w.held = s.held
         w.dormant = false                                      -- a lost copy is wanted again
         return
     end
     local e = M.byId[id]
     if not e or not ue.valid(e.actor) then return end
-    if e.localAuth and e.heldHere then return end            -- we're holding it: our hand wins here (the host
-                                                             -- shows the first holder to everyone else)
-    e.localAuth = false
+    -- Host-confirmed holds override prediction, even on the host's own headset.
+    if e.heldHere and not s.held then return end
+    e.localAuth, e.heldHere = false, false
     if not e.follow then setPhysics(e, false) end
     e.follow = e.follow or {}
     local f = e.follow
+    f.held = s.held
     f.p, f.rot, f.v, f.at, f.rest = s.p, s.rot, s.v, now, s.rest
 end
 
@@ -690,8 +706,11 @@ local function updateEntry(id, e, now, dt, doSend, held, ctx)
         return
     end
     if e.localAuth then
+        local wasHeld = e.heldHere == true
         e.heldHere = held[e.key] ~= nil
-        if doSend and e.kind == 1 and not e.heldHere then
+        local changed = wasHeld ~= e.heldHere
+        if changed then doSend = true end
+        if doSend and not changed and e.kind == 1 and not e.heldHere then
             -- Map objects that are merely rolling around: ~15 Hz each, and a cap per round.
             if e.lastSent > 0 and now - e.lastSent < LEVEL_INTERVAL then doSend = false
             elseif ctx.levelBudget <= 0 then doSend = false
@@ -722,7 +741,7 @@ local function updateEntry(id, e, now, dt, doSend, held, ctx)
             if dx * dx + dy * dy + dz * dz > SNAP_DIST * SNAP_DIST then
                 e.actor:K2_SetActorLocationAndRotation(ue.vec(tx, ty, tz), f.rot, false, {}, true)
             else
-                local k = 1 - math.exp(-FOLLOW_RATE * dt)
+                local k = 1 - math.exp(-(f.held and 55 or FOLLOW_RATE) * dt)
                 local loc = ue.vec(cur.X + dx * k, cur.Y + dy * k, cur.Z + dz * k)
                 local rot = ue.math():RLerp(e.actor:K2_GetActorRotation(), f.rot, k, true)
                 e.actor:K2_SetActorLocationAndRotation(loc, rot, false, {}, true)
@@ -776,7 +795,7 @@ function M.tick(active)
     end
 
     -- Picking something up makes us its controller.
-    local held = heldActors()
+    local held = heldActors(now)
     for k, a in pairs(held) do
         local e = M.byActor[k]
         if not e and not (noAdopt[k] and now < noAdopt[k]) then
@@ -812,7 +831,10 @@ function M.heldWeapon(handProp)
     if not pawn then return nil end
     local a
     pcall(function() a = pawn[handProp]["Grabbed Actor"] end)
-    if isItem(a) then return a end
+    if isItem(a) then
+        local e = M.byActor[key(a)]
+        if not locked(e, os.clock()) then return a end
+    end
 end
 
 function M.count()

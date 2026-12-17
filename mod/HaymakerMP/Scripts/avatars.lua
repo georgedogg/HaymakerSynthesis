@@ -111,18 +111,10 @@ end
 -- (BoneName, InTransform, BoneSpace), GetBoneTransformByName, ResetBoneTransformByName; EBoneSpaces
 -- WorldSpace=0 ComponentSpace=1; SkinnedMeshComponent:SetSkeletalMesh(NewMesh, bReinitPose), GetBoneIndex;
 -- Actor:AddComponentByClass(Class, bManualAttachment, RelativeTransform, bDeferredFinish).
--- The player body is a UE4-mannequin-skeleton mesh (bone props upperarm_r / hand_r on BP_VRPhysicsPawn_V2C and
--- BP_Enemy; ABP_EpicBody_VRAvatar). Candidate meshes (all SkeletalMesh objects in the dump): the local pawn's
--- own Mesh asset first, then the known player/enemy skins.
+-- NPC presets use the common mannequin bones. Validate each body before driving it.
 local ACTOR_CLASS = "/Script/Engine.Actor"
 local POSEABLE_CLASS = "/Script/Engine.PoseableMeshComponent"
-local MESH_CANDIDATES = {
-    "/Game/PlayerSkinWithStatusPlane.PlayerSkinWithStatusPlane",
-    "/Game/QuestMan2.QuestMan2",
-    "/Game/BaseGuy.BaseGuy",
-    "/Game/Man/Mesh/Full/MMAplayerSomeTorso.MMAplayerSomeTorso",
-    "/Game/SKM_Enemy_Medium_MMA.SKM_Enemy_Medium_MMA",
-}
+local fighters = require("fighters")
 local DRIVEN = { "head", "upperarm_l", "upperarm_r", "lowerarm_l", "lowerarm_r", "hand_l", "hand_r" }
 local FINGER = { l = "middle_01_l", r = "middle_01_r" }   -- optional, gives the finger direction for hand aim
 -- Tunables (cm / degrees) to adjust once seen in VR.
@@ -132,10 +124,7 @@ local ELBOW_OUT, ELBOW_DOWN = 0.45, 1.0  -- elbow pole hint weights
 local VALIDATE_AFTER, VALIDATE_TOL, VALIDATE_GIVEUP = 20, 25, 90
 
 local ZERO_ROT = { Pitch = 0, Yaw = 0, Roll = 0 }
-local skelFailed, skelFailLogged = false, false
-local skelCreateFails = 0
-local meshObj, meshName          -- cached chosen mesh (a UObject) and its label
-
+local skelFailed = {}
 local function finite(x) return type(x) == "number" and x == x and x ~= math.huge and x ~= -math.huge end
 
 -- quaternions as { x, y, z, w } (Hamilton, matches ue.rot2quat / qForward above)
@@ -201,12 +190,9 @@ local XF = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = 0, Y
 local FN = setmetatable({}, { __index = function(t, k) local v = FName(k) t[k] = v return v end })
 local function tv(v) return { v.X, v.Y, v.Z } end
 
-local function logSkelFail(msg)
-    skelFailed = true
-    if not skelFailLogged then
-        skelFailLogged = true
-        ue.log("avatar: game-mesh avatar unavailable, using primitive avatars: " .. tostring(msg))
-    end
+local function logSkelFail(index, msg)
+    skelFailed[index] = true
+    ue.log("avatar: falling back for " .. fighters.list[index].label .. ": " .. tostring(msg))
 end
 
 local function hasBones(comp)
@@ -215,22 +201,6 @@ local function hasBones(comp)
         if not ok or type(idx) ~= "number" or idx < 0 then return false, b end
     end
     return true
-end
-
--- Local pawn's own body mesh asset (preferred: it is the official player model).
-local function localPawnMesh()
-    local ok, m = pcall(function()
-        local pawn = ue.pawn()
-        if not pawn then return nil end
-        local c = pawn.Mesh
-        if ue.valid(c) then
-            local sm = c.SkeletalMesh
-            if ue.valid(sm) then return sm end
-        end
-        return nil
-    end)
-    if ok and ue.valid(m) then return m end
-    return nil
 end
 
 -- Try to put a mesh on the component and verify the driven bones exist. Returns true or false, why.
@@ -242,31 +212,26 @@ local function tryMesh(comp, mesh)
     return true
 end
 
-local function chooseMesh(comp)
-    if ue.valid(meshObj) then
-        local ok, why = tryMesh(comp, meshObj)
-        if ok then return true end
-        meshObj = nil
-        ue.log("avatar: cached mesh failed: " .. tostring(why))
+local function chooseMesh(av, comp, cls, index)
+    local spec = fighters.list[index]
+    local body = ue.find(spec.body)
+    local head = spec.head and ue.find(spec.head)
+    if not body or (spec.head and not head) or not tryMesh(comp, body) then
+        spec = fighters.list[2]
+        body, head = ue.find(spec.body), nil
+        if not body or not tryMesh(comp, body) then error("NPC skeleton unavailable") end
     end
-    local tried = {}
-    local lm = localPawnMesh()
-    local cands = {}
-    if lm then cands[#cands + 1] = { lm, "local pawn mesh" } end
-    for _, path in ipairs(MESH_CANDIDATES) do
-        local m = ue.find(path)
-        if m then cands[#cands + 1] = { m, path } end
-    end
-    for _, c in ipairs(cands) do
-        local ok, why = tryMesh(comp, c[1])
-        if ok then
-            meshObj, meshName = c[1], c[2]
-            ue.log("avatar: using game mesh " .. c[2])
-            return true
+    av.skel.meshName = spec.label
+    if head then
+        for _, mesh in ipairs({ head, spec.hair and ue.find(spec.hair) }) do
+            local extra = av.skelActor:AddComponentByClass(cls, false,
+                xform({0, 0, 0}, {0, 0, 0, 1}), false)
+            extra:SetCollisionEnabled(0)
+            extra:SetGenerateOverlapEvents(false)
+            extra:SetSkeletalMesh(mesh, true)
+            extra:SetMasterPoseComponent(comp, true)
         end
-        tried[#tried + 1] = c[2] .. " (" .. tostring(why) .. ")"
     end
-    return false, "no usable mesh: " .. (#tried > 0 and table.concat(tried, "; ") or "none loaded")
 end
 
 local function makeHud(av, at)
@@ -287,7 +252,7 @@ local function makeHud(av, at)
 end
 
 -- Returns avatar or nil, error (does not register/log; M.create does).
-local function createSkel(id, name, at)
+local function createSkel(id, name, at, index)
     local actCls, compCls = ue.find(ACTOR_CLASS), ue.find(POSEABLE_CLASS)
     if not actCls then return nil, "class " .. ACTOR_CLASS .. " not found" end
     if not compCls then return nil, "class " .. POSEABLE_CLASS .. " not found" end
@@ -301,11 +266,10 @@ local function createSkel(id, name, at)
         if not ue.valid(comp) then error("AddComponentByClass returned no component") end
         av.skel.comp = comp
         pcall(function() comp:SetMobility(2) end)
-        local mok, why = chooseMesh(comp)
-        if not mok then error(why) end
+        chooseMesh(av, comp, compCls, index)
         pcall(function() comp:SetCollisionEnabled(0) end)
         pcall(function() comp:SetGenerateOverlapEvents(false) end)
-        pcall(function() comp:SetVisibility(false, false) end)   -- hidden until the reference pose is captured
+        pcall(function() comp:SetVisibility(false, true) end)   -- hidden until the reference pose is captured
     end)
     if not ok then
         ue.destroy(actor)
@@ -355,7 +319,7 @@ local function captureRef(av)
     seg("upperarm_l", "lowerarm_l") seg("lowerarm_l", "hand_l")
     seg("upperarm_r", "lowerarm_r") seg("lowerarm_r", "hand_r")
     ue.log(string.format("avatar mesh '%s': headZ %.0f arm %.0f+%.0f meshYaw %.0f",
-        tostring(meshName), ref.head.p[3], sk.upperarm_r_lowerarm_r, sk.lowerarm_r_hand_r, sk.meshYaw))
+        tostring(sk.meshName), ref.head.p[3], sk.upperarm_r_lowerarm_r, sk.lowerarm_r_hand_r, sk.meshYaw))
     return true
 end
 
@@ -444,7 +408,7 @@ local function updateSkel(av, p, down)
         if sk.frames >= 3 and captureRef(av) then
             -- ok, continue this frame
         else
-            if sk.frames > 120 then logSkelFail("reference pose never became available") return false end
+            if sk.frames > 120 then logSkelFail(av.fighter, "reference pose never became available") return false end
             pcall(function() comp:K2_SetWorldLocationAndRotation(p.head, ZERO_ROT, false, {}, true) end)
             return true
         end
@@ -500,7 +464,7 @@ local function updateSkel(av, p, down)
     local rt = driveArm(av, "r", p.rhand, p.rq, cq, cpos, p.yaw)
 
     if not sk.ready then
-        pcall(function() comp:SetVisibility(true, false) end)
+        pcall(function() comp:SetVisibility(true, true) end)
         sk.ready = true
         sk.readyAt = sk.frames
     end
@@ -516,11 +480,11 @@ local function updateSkel(av, p, down)
                 sk.validated = true
                 ue.log(string.format("avatar #%d skeletal drive validated (hand err %.1f cm, head err %.1f cm)", av.id, err, herr))
             elseif sk.frames - sk.readyAt >= VALIDATE_GIVEUP then
-                logSkelFail(string.format("bone drive off target (hand %.0f cm, head %.0f cm)", err, herr))
+                logSkelFail(av.fighter, string.format("bone drive off target (hand %.0f cm, head %.0f cm)", err, herr))
                 return false
             end
         elseif sk.frames - sk.readyAt >= VALIDATE_GIVEUP then
-            logSkelFail("cannot read bones back")
+            logSkelFail(av.fighter, "cannot read bones back")
             return false
         end
     end
@@ -531,20 +495,18 @@ end
 local retryAt = {}
 
 -- Spawns every part at `at` (the remote head). Returns the avatar or nil (logged, retried after RETRY_S).
-function M.create(id, name, at)
+function M.create(id, name, at, index)
     at = at or ue.vec(0, 0, 0)
-    if not skelFailed then
-        local sav, serr = createSkel(id, name, at)
+    index = index or 1
+    if not skelFailed[index] then
+        local sav, serr = createSkel(id, name, at, index)
         if sav then
             sav.color = COLORS[(id % #COLORS) + 1]
             M.list[id] = sav
             logRL("ok" .. id, "avatar (game mesh) created for " .. tostring(name) .. " (#" .. id .. ") at " .. fmtv(at), 5)
             return sav
         end
-        -- A spawn can fail while the world is changing: only give up on game-mesh avatars after repeated failures.
-        skelCreateFails = skelCreateFails + 1
-        if skelCreateFails >= 3 then logSkelFail(serr)
-        else logRL("skelfail" .. id, "avatar: game-mesh avatar failed (" .. tostring(serr) .. "), primitive for now", 5) end
+        logRL("skelfail" .. id, "avatar: NPC creation failed: " .. tostring(serr), 5)
     end
     local color = COLORS[(id % #COLORS) + 1]
     local hand = lighter(color, 0.45)
@@ -749,6 +711,8 @@ function M.update(rp)
     if not p then logRL("pose" .. tostring(rp.id), "avatar: bad pose for #" .. tostring(rp.id), 10) return end
 
     local av = M.list[rp.id]
+    local index = fighters.index(p.flags)
+    if av and av.fighter ~= index then M.destroy(rp.id) av = nil end
     if av and not av.ragdoll then
         local ok, missing = intact(av)
         if not ok then
@@ -759,7 +723,8 @@ function M.update(rp)
     end
     if not av then
         if (retryAt[rp.id] or 0) > os.clock() then return end
-        av = M.create(rp.id, rp.name, p.head)
+        av = M.create(rp.id, rp.name, p.head, index)
+        if av then av.fighter = index end
         if not av then return end
     end
     av.name = rp.name

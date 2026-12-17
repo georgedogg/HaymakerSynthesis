@@ -17,7 +17,7 @@ public sealed class SidecarConfig
     public bool EnableSteam { get; set; } = true;
     public bool EnableLan { get; set; } = true;
     public int PoseSendHz { get; set; } = 40;
-    public int InterpDelayMs { get; set; } = 90;
+    public int InterpDelayMs { get; set; } = 60;
     public int DefaultMaxPlayers { get; set; } = 4;
 
     public static SidecarConfig Load(string path)
@@ -155,6 +155,8 @@ public sealed class MpService : IDisposable
                 break;
             }
             case SessionEventKind.EnemyDestroyed:
+                _enemyOutAt.Remove((ushort)e.ObjId);
+                _enemyOutPose.Remove((ushort)e.ObjId);
                 _events.Enqueue($"E ENEMYDEL {e.ObjId}"); break;
             case SessionEventKind.EnemyHit:
             {
@@ -437,9 +439,10 @@ public sealed class MpService : IDisposable
         return _lanBrowse.Servers.Concat(steam.Where(x => !friendAddr.Contains(x.Address))).Concat(friends);
     }
 
+    readonly StringBuilder _reply = new(4096);
     string Reply(bool wantList)
     {
-        var sb = new StringBuilder(1024);
+        var sb = _reply.Clear();
         var s = _session;
         sb.Append("S ").Append(_state).Append(' ').Append(s?.LocalId ?? 0).Append(' ').Append(s?.IsHost == true ? 1 : 0)
           .Append(' ').Append(s?.Players.Count ?? 0).Append(' ').Append(s?.Settings.MaxPlayers ?? 0)
@@ -472,15 +475,22 @@ public sealed class MpService : IDisposable
                 sb.Append("O ").Append(st.Id).Append(' ').Append(auth).Append(' ').Append(ObjLine(st)).Append('\n');
             // Clients get the host's enemies as interpolated pose lines, capped at ~25 per second per enemy.
             if (!s.IsHost)
-                foreach (var (en, pose) in s.SampleEnemies())
+            {
+                double frameTime = s.NowMs;
+                foreach (var en in s.Enemies.Values)
                 {
-                    if (_enemyOutAt.TryGetValue(en.Id, out var at) && Now - at < 40) continue;
-                    if (_enemyOutPose.TryGetValue(en.Id, out var prev) && ReferenceEquals(prev, pose)) continue;   // held, nothing new
-                    _enemyOutAt[en.Id] = Now; _enemyOutPose[en.Id] = pose;
+                    // Skip bone interpolation and allocations on frames that cannot send a pose.
+                    if (_enemyOutAt.TryGetValue(en.Id, out var at) && frameTime - at < 40) continue;
+                    var pose = en.Buffer.Sample(frameTime);
+                    if (pose == null) continue;
+                    _enemyOutAt[en.Id] = frameTime;
+                    if (_enemyOutPose.TryGetValue(en.Id, out var prev) && ReferenceEquals(prev, pose)) continue;
+                    _enemyOutPose[en.Id] = pose;
                     sb.Append("EN ").Append(en.Id);
                     AppendEnemyPose(sb, pose);
-                    sb.Append('\n');
+                    sb.Append(' ').Append(pose.TimeMs).Append('\n');
                 }
+            }
         }
         while (_events.TryDequeue(out var e)) sb.Append(e).Append('\n');
         if (wantList)

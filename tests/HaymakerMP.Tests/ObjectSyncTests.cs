@@ -55,6 +55,30 @@ public class ObjectSyncTests
     }
 
     [Fact]
+    public void OldGuestPacketsCannotRepopulateTheNextMap()
+    {
+        using var host = NewHost(out var ht);
+        using var guest = NewClient(ht, "Guest");
+        var all = new[] { host, guest };
+        Pump(all, 3000, () => guest.IsActive);
+        Assert.True(guest.IsActive);
+        ht.SimulatedLatencyMs = 90;
+        guest.SetLocalPose(new PlayerPose());
+        host.ChangeMap("LvOctagon");
+        Pump(all, 400);
+        Assert.Equal("LvOctagon", guest.Settings.Map);
+        Assert.Empty(host.RemotePoses());
+        Assert.Null(host.Combat!.Players[guest.LocalId].History.Latest);
+        using var late = NewClient(ht, "Late");
+        var three = new[] { host, guest, late };
+        Pump(three, 3000, () => late.IsActive);
+        Assert.True(late.IsActive);
+        late.SetLocalPose(new PlayerPose());
+        Pump(three, 1000, () => host.RemotePoses().Any());
+        Assert.Equal(late.LocalId, Assert.Single(host.RemotePoses()).player.Id);
+    }
+
+    [Fact]
     public void StateCodecRoundTrips()
     {
         var w = new WireWriter(); var s = St(7, 123.25f, ObjFlags.Held);
@@ -115,6 +139,17 @@ public class ObjectSyncTests
         Assert.Equal(a.LocalId, host.Objects[lid].Authority);
         Assert.DoesNotContain(host.DrainObjectStates(), g => g.authority == b.LocalId);
         Assert.DoesNotContain(a.DrainObjectStates(), g => g.authority == b.LocalId);
+
+        Assert.Equal(a.LocalId, b.Objects[lid].Authority);
+        Assert.Contains(b.DrainObjectStates(), g => g.authority == a.LocalId && g.state.Flags == ObjFlags.Held);
+        host.PublishObjectState(St(lid, -42, ObjFlags.Held));
+        Assert.Contains(host.DrainObjectStates(), g => g.authority == a.LocalId);
+        // Even a pause longer than the old 400 ms lease must not allow theft.
+        Pump(all, 480);
+        b.PublishObjectState(St(lid, -11, ObjFlags.Held));
+        Pump(all, 100);
+        Assert.Equal(a.LocalId, b.Objects[lid].Authority);
+        Assert.Equal(a.LocalId, host.Objects[lid].Authority);
 
         // Alice lets go: Bob's hold now wins.
         a.PublishObjectState(St(lid, 90, ObjFlags.AtRest));
@@ -178,6 +213,11 @@ public class ObjectSyncTests
         c.DestroyObject(id);   // Cara is not the creator: host ignores it
         Pump(all4, 300);
         Assert.True(host.Objects.ContainsKey(id));
+        a.DestroyObject(id);
+        Pump(all4, 100);
+        Assert.True(host.Objects.ContainsKey(id), "even the creator cannot delete a held weapon");
+        b.PublishObjectState(St(id, 210, ObjFlags.AtRest));
+        Pump(all4, 1000, () => a.Objects[id].Last.Flags == ObjFlags.AtRest);
         a.DestroyObject(id);
         ev = Pump(all4, 1500, () => !b.Objects.ContainsKey(id) && !c.Objects.ContainsKey(id));
         Assert.False(host.Objects.ContainsKey(id));

@@ -76,7 +76,7 @@ local function weaponSegment(handProp, handPos)
     local now = os.clock()
     local prev = tips[handProp]
     local vel = { X = 0, Y = 0, Z = 0 }
-    if prev and now > prev.t then
+    if prev and now > prev.t and now - prev.t < 0.08 then
         local dt = now - prev.t
         vel = { X = (tip.X - prev.p.X) / dt, Y = (tip.Y - prev.p.Y) / dt, Z = (tip.Z - prev.p.Z) / dt }
     end
@@ -88,10 +88,10 @@ end
 
 -- me: local pose table from pose.read(); called every tick while in a session on the same map.
 function M.detect(me)
-    if M.knockedOut then return end
+    if M.knockedOut or not next(net.remotes) then return end
     local weapons = {
-        { prop = "HandLeft", hand = me.lhand, hvel = me.lvel },
-        { prop = "HandRight", hand = me.rhand, hvel = me.rvel },
+        { prop = "HandLeft", hand = me.lhand, prev = me.prevL, hvel = me.lvel },
+        { prop = "HandRight", hand = me.rhand, prev = me.prevR, hvel = me.rvel },
     }
     for _, w in ipairs(weapons) do w.tip, w.tvel, w.mass = weaponSegment(w.prop, w.hand) end
 
@@ -106,8 +106,8 @@ function M.detect(me)
             for i, w in ipairs(weapons) do
                 if w.tip then
                     -- Held weapon: test its whole length against head and torso.
-                    if speed(w.tvel) >= M.MinSpeed then
-                        local cap = math.min(speed(w.tvel), speed(w.hvel) * 2.4 + M.MinSpeed, 2400)
+                    if speed(w.tvel) >= M.MinSpeed and speed(w.hvel) * 2.4 >= M.MinSpeed then
+                        local cap = math.min(speed(w.tvel), speed(w.hvel) * 2.4, 2400)
                         local s = speed(w.tvel)
                         local v = { X = w.tvel.X / s * cap, Y = w.tvel.Y / s * cap, Z = w.tvel.Z / s * cap }
                         local pHead, dHead = segSeg(w.hand, w.tip, headPos, headPos)
@@ -120,11 +120,13 @@ function M.detect(me)
                     end
                 elseif speed(w.hvel) >= M.MinSpeed then
                     local limb = i == 1 and LIMB.LeftHand or LIMB.RightHand
-                    if dist2(w.hand, headPos) <= rh * rh then
-                        claim(rp, limb, ZONE.Head, w.hand, w.hvel)
+                    local start = w.prev or w.hand
+                    local point = closestOnSeg(headPos, start, w.hand)
+                    if dist2(point, headPos) <= rh * rh then
+                        claim(rp, limb, ZONE.Head, point, w.hvel)
                     else
-                        local c = closestOnSeg(w.hand, top, bot)
-                        if dist2(w.hand, c) <= rt * rt then claim(rp, limb, ZONE.Torso, w.hand, w.hvel) end
+                        local hit, distance = segSeg(start, w.hand, top, bot)
+                        if distance <= rt * rt then claim(rp, limb, ZONE.Torso, hit, w.hvel) end
                     end
                 end
             end

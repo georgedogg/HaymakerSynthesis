@@ -120,6 +120,13 @@ public class CombatTests
     }
 
     [Fact]
+    public void ThresholdHitsHaveNonzeroDamage()
+    {
+        var ca = new CombatAuthority();
+        Assert.True(ca.ComputeDamage(Punch(1), HitZone.Torso, ca.Config.MinDamageSpeed) >= 1);
+    }
+
+    [Fact]
     public void DamageCurveIsMonotonic()
     {
         var ca = new CombatAuthority();

@@ -1,4 +1,4 @@
-# HaymakerMP 0.4.1: multiplayer PvP for Haymaker (PCVR)
+# HaymakerMP 0.4.2: multiplayer PvP for Haymaker (PCVR)
 
 HaymakerMP adds player-hosted multiplayer to Haymaker (Steam app 2855020). One player hosts a listen server from inside the game. Friends then join through the in-VR server browser: over LAN, over the internet through Steam (no port forwarding), or by direct IP.
 
@@ -26,6 +26,10 @@ Everything goes into `Haymaker\Binaries\Win64\`. No original game file is modifi
 Any file the installer replaces is first copied to `Win64\HaymakerMP_backup\<date-time>\`. Uninstall removes exactly the files it added, puts the backups back, and keeps your `config.json` when you update.
 
 ## Playing
+
+All players need **0.4.2**. Open the multiplayer menu and tap **Fighter** to cycle through Street fighter,
+MMA, Tank top and Suit. Friends see the selection on your avatar. Your own first-person hands stay unchanged.
+The mod remembers the choice in `fighter.txt` when the game directory is writable.
 
 - **Open the multiplayer menu in VR:** raise both hands above your head for about a second. On desktop, use **Ctrl+M**.
 - **Press buttons** by poking them with either hand. The game's own menu laser also works where the game provides one.
@@ -185,6 +189,10 @@ in the map are shared the same way once picked up. Items are cleared when the ma
   a headset (no player body without one). Corners are 1.5 m either side of where you entered the map, not marked
   positions in the cage.
 
+**0.4.2** sends grab and release changes reliably, corrects contested grips, and checks fist movement
+between frames. The default interpolation delay is now 60 ms and increases automatically on uneven connections.
+Existing installs keep their configured delay when updated through Setup.
+
 **0.4.1** improves movement on jittery connections and rejects outdated poses during hit checks.
 Changing maps clears queued hits and old poses. Hosts can return to the starting map using the game menu.
 All players need 0.4.1 to play together. Two local sidecars passed travel and rejoin tests.
@@ -208,11 +216,11 @@ two-player session.
 
 **Limitations:**
 
-- Remote players are shown as simple coloured primitives: head, torso, arms, hands and a name/health plate. They aren't Haymaker character models.
+- If an NPC mesh or its skeleton cannot be driven, a simpler avatar appears.
 - Strikes are detected for hands and hand-held weapons only. Kicks and knees aren't detected yet.
 - Steam P2P can't be tested against yourself; use two Steam accounts or PCs.
 - There's no host migration.
-- Bots from the game's sandbox menu are not networked. Each player sees only their own bots.
+- The host controls the shared NPCs. Guests see animated copies and send strike reports to the host.
 - Gunshots and explosions are not networked. A shot only hits players through the hand/weapon strike check.
 - Items placed by a map's own weapon spawner may appear twice: once locally, once shared.
 - Steam invites and "Join game" only work while Haymaker is already running; they don't launch the game.

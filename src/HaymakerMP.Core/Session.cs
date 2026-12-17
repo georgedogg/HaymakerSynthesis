@@ -36,7 +36,7 @@ public sealed class GameSession : IDisposable
     public IReadOnlyDictionary<byte, RemotePlayer> Players => _players;
     public CombatAuthority? Combat { get; }
     public int PoseSendHz { get; set; } = 40;
-    public int ObjSendHz { get; set; } = 20;
+    public int ObjSendHz { get; set; } = 30;
     public int EnemySendHz { get; set; } = 15;
     public const int MaxEnemies = 64;     // enemies + their attack-preview ghosts
     public EnemyConfig EnemyCfg { get; } = new();
@@ -69,6 +69,15 @@ public sealed class GameSession : IDisposable
     readonly Dictionary<uint, ObjState> _outObj = new();          // local authority states waiting to be sent
     readonly List<(ObjState state, byte authority)> _inObj = new(); // received states for the game
     double _lastObjSent;
+    uint _objectSequence;
+    // Host compares per client and object. Clients compare only the host's ordered stream.
+    readonly Dictionary<(byte, uint), uint> _objectReceived = new();
+    bool NewState(byte source, uint id, uint sequence)
+    {
+        if (_objectReceived.TryGetValue((source, id), out var last) && unchecked((int)(sequence - last)) <= 0) return false;
+        _objectReceived[(source, id)] = sequence;
+        return true;
+    }
     readonly Dictionary<ushort, NetEnemy> _enemies = new();
     readonly Dictionary<ushort, EnemyPose> _outEnemy = new();     // host: newest pose per enemy waiting to go out
     double _lastEnemySent;
@@ -143,7 +152,7 @@ public sealed class GameSession : IDisposable
         c.ClaimId = ++_claimSeq;
         c.AttackerTimeMs = (uint)NowMs;
         if (IsHost) QueueClaim(0, c, 0, false);
-        else if (IsActive) { var w = Protocol.Begin(Msg.HitClaim); c.Write(w); _transport.Send(_hostConn, w.Span, Channel.Reliable); }
+        else if (IsActive) { var w = BeginMessage(Msg.HitClaim); c.Write(w); _transport.Send(_hostConn, w.Span, Channel.Reliable); }
     }
 
     /// <summary>Remote players' poses for rendering now (interpolated).</summary>
@@ -160,7 +169,7 @@ public sealed class GameSession : IDisposable
 
     void ClearMapState()
     {
-        _objects.Clear(); _outObj.Clear(); _inObj.Clear();
+        _objectReceived.Clear(); _objects.Clear(); _outObj.Clear(); _inObj.Clear();
         _enemies.Clear(); _outEnemy.Clear();
         _claimQueue.Clear();
         _localPose = null;
@@ -174,7 +183,7 @@ public sealed class GameSession : IDisposable
         if (!IsHost || string.IsNullOrWhiteSpace(map)) return;
         Settings.Map = map;
         ClearMapState();
-        var w = Protocol.Begin(Msg.MapChange); w.Str(map, 64);
+        var w = BeginMessage(Msg.MapChange); w.Str(map, 64); w.U32(++_mapGeneration);
         Broadcast(w, Channel.Reliable);
         _events.Enqueue(new(SessionEventKind.MapChange, Text: map));
     }
@@ -185,7 +194,7 @@ public sealed class GameSession : IDisposable
         if (string.IsNullOrWhiteSpace(map)) return;
         if (IsHost) { ChangeMap(map); return; }
         if (!IsActive) return;
-        var w = Protocol.Begin(Msg.MapRequest); w.Str(map, 64);
+        var w = BeginMessage(Msg.MapRequest); w.Str(map, 64);
         _transport.Send(_hostConn, w.Span, Channel.Reliable);
     }
 
@@ -207,14 +216,18 @@ public sealed class GameSession : IDisposable
         if (!ValidId(o, LocalId)) return;
         if (IsHost)
         {
-            if (!AcceptAnnounce(o, LocalId)) return;
-            var w = Protocol.Begin(Msg.ObjAnnounce); o.WriteAnnounce(w);
+            if (!AcceptAnnounce(o, LocalId))
+            {
+                if (_objects.TryGetValue(o.Id, out var existing)) _inObj.Add((existing.Last, existing.Authority));
+                return;
+            }
+            var w = BeginMessage(Msg.ObjAnnounce); o.WriteAnnounce(w);
             Broadcast(w, Channel.Reliable);
         }
         else
         {
             _objects[o.Id] = o;
-            var w = Protocol.Begin(Msg.ObjAnnounce); o.WriteAnnounce(w);
+            var w = BeginMessage(Msg.ObjAnnounce); o.WriteAnnounce(w);
             _transport.Send(_hostConn, w.Span, Channel.Reliable);
         }
     }
@@ -223,16 +236,27 @@ public sealed class GameSession : IDisposable
     public void PublishObjectState(ObjState st)
     {
         if (!IsActive || !_objects.TryGetValue(st.Id, out var o)) return;
-        if (IsHost && HeldByOther(o, LocalId, NowMs)) return;   // a client grabbed it first: the host's copy follows theirs
+        if (IsHost && HeldByOther(o, LocalId, NowMs))
+        {
+            _inObj.Add((o.Last, o.Authority));
+            return;
+        }
+        bool edge = o.Last.Flags != st.Flags || o.Authority != LocalId;
         o.Last = st; o.Authority = LocalId; o.LastUpdateMs = NowMs;
-        _outObj[st.Id] = st;
+        if (edge)
+        {
+            _outObj.Remove(st.Id);
+            SendObjStates([st], LocalId, -1, channel: Channel.Reliable);
+        }
+        else _outObj[st.Id] = st;
     }
 
     public void DestroyObject(uint id)
     {
-        if (!IsActive || !_objects.Remove(id)) return;
+        if (!IsActive || !_objects.TryGetValue(id, out var obj) || HeldByOther(obj, LocalId, NowMs)) return;
+        _objects.Remove(id);
         _outObj.Remove(id);
-        var w = Protocol.Begin(Msg.ObjDestroy); w.U32(id);
+        var w = BeginMessage(Msg.ObjDestroy); w.U32(id);
         if (IsHost) Broadcast(w, Channel.Reliable);
         else _transport.Send(_hostConn, w.Span, Channel.Reliable);
     }
@@ -240,6 +264,7 @@ public sealed class GameSession : IDisposable
     /// <summary>Object states received since the last call (newest per object), with the player controlling each.</summary>
     public List<(ObjState state, byte authority)> DrainObjectStates()
     {
+        if (_inObj.Count == 0) return [];
         var latest = new Dictionary<uint, (ObjState, byte)>();
         foreach (var e in _inObj) latest[e.state.Id] = e;
         _inObj.Clear();
@@ -267,7 +292,7 @@ public sealed class GameSession : IDisposable
     }
 
     /// <summary>How long a holder's claim lasts without updates (a dropped connection releases it).</summary>
-    public const int HeldLockMs = 400;
+    public const int HeldLockMs = 1500;
 
     /// <summary>Someone other than <paramref name="sender"/> is holding the object right now.</summary>
     static bool HeldByOther(NetObject o, byte sender, double now) =>
@@ -285,18 +310,18 @@ public sealed class GameSession : IDisposable
         return true;
     }
 
-    void SendObjStates(IEnumerable<ObjState> states, byte authority, int except, int onlyConn = -1)
+    void SendObjStates(IEnumerable<ObjState> states, byte authority, int except, int onlyConn = -1, Channel channel = Channel.Unreliable)
     {
         var list = states.ToList();
         const int perPacket = 32;                         // 32 * 31 B + header < 1100 B
         for (int i = 0; i < list.Count; i += perPacket)
         {
-            var w = Protocol.Begin(Msg.ObjState); w.U8(authority);
+            var w = BeginMessage(Msg.ObjState); w.U8(authority); w.U32(++_objectSequence);
             int n = Math.Min(perPacket, list.Count - i); w.U8((byte)n);
             for (int k = 0; k < n; k++) list[i + k].Write(w);
-            if (onlyConn >= 0) _transport.Send(onlyConn, w.Span, Channel.Unreliable);
-            else if (IsHost) Broadcast(w, Channel.Unreliable, except);
-            else _transport.Send(_hostConn, w.Span, Channel.Unreliable);
+            if (onlyConn >= 0) _transport.Send(onlyConn, w.Span, channel);
+            else if (IsHost) Broadcast(w, channel, except);
+            else _transport.Send(_hostConn, w.Span, channel);
         }
     }
 
@@ -313,7 +338,7 @@ public sealed class GameSession : IDisposable
         }
         else e.Info = info;
         e.LastUpdateMs = NowMs;
-        var w = Protocol.Begin(Msg.EnemyAnnounce); info.Write(w);
+        var w = BeginMessage(Msg.EnemyAnnounce); info.Write(w);
         Broadcast(w, Channel.Reliable);
         return true;
     }
@@ -322,6 +347,7 @@ public sealed class GameSession : IDisposable
     public void PublishEnemyPose(EnemyPose p)
     {
         if (!IsHost || !IsActive || !_enemies.TryGetValue(p.Id, out var e)) return;
+        if (ReferenceEquals(e.Last, p)) p = p.Clone();
         e.Last = p; e.LastUpdateMs = NowMs;
         _outEnemy[p.Id] = p;
     }
@@ -332,7 +358,7 @@ public sealed class GameSession : IDisposable
         if (!IsHost || !IsActive || !_enemies.TryGetValue(id, out var e)) return;
         if (MathF.Abs(e.Info.Health - health) < 0.25f && e.Info.Posture == posture && MathF.Abs(e.Info.MaxHealth - maxHealth) < 0.25f) return;
         e.Info.Health = health; e.Info.MaxHealth = maxHealth; e.Info.Posture = posture;
-        var w = Protocol.Begin(Msg.EnemyState); w.U16(id); w.F32(health); w.F32(maxHealth); w.U8((byte)posture);
+        var w = BeginMessage(Msg.EnemyState); w.U16(id); w.F32(health); w.F32(maxHealth); w.U8((byte)posture);
         Broadcast(w, Channel.Reliable);
     }
 
@@ -341,7 +367,7 @@ public sealed class GameSession : IDisposable
     {
         if (!IsHost || !_enemies.Remove(id)) return;
         _outEnemy.Remove(id);
-        var w = Protocol.Begin(Msg.EnemyDestroy); w.U16(id);
+        var w = BeginMessage(Msg.EnemyDestroy); w.U16(id);
         Broadcast(w, Channel.Reliable);
     }
 
@@ -364,7 +390,7 @@ public sealed class GameSession : IDisposable
         if (IsHost) QueueClaim(0, c, enemyId, true);
         else if (IsActive)
         {
-            var w = Protocol.Begin(Msg.EnemyHit); w.U16(enemyId); c.Write(w);
+            var w = BeginMessage(Msg.EnemyHit); w.U16(enemyId); c.Write(w);
             _transport.Send(_hostConn, w.Span, Channel.Reliable);
         }
     }
@@ -382,7 +408,7 @@ public sealed class GameSession : IDisposable
         if (evt == null) return verdict;
         if (_players.TryGetValue(targetId, out var tp))
         { tp.Health = evt.NewHealth; tp.Posture = Combat!.Players[targetId].Posture; tp.Deaths = Combat.Players[targetId].Deaths; }
-        var w = Protocol.Begin(Msg.Damage); evt.Write(w);
+        var w = BeginMessage(Msg.Damage); evt.Write(w);
         Broadcast(w, Channel.Reliable);
         _events.Enqueue(new(SessionEventKind.Damage, evt.TargetId, Damage: evt));
         if (Match != null && evt.KnockedOut) { var a = new MatchActions(); Match.OnKnockout(EnemyConfig.AttackerId, targetId, NowMs, a); ApplyMatch(a, NowMs); }
@@ -411,7 +437,10 @@ public sealed class GameSession : IDisposable
         foreach (var p in _outEnemy.Values)
         {
             p.TimeMs = (uint)now;                                                // stamp at send time
-            var w = Protocol.Begin(Msg.EnemyPose); p.Write(w);
+            var history = _enemies[p.Id].Sent;
+            if (history.Count == 8) history.Dequeue();
+            history.Enqueue(p);
+            var w = BeginMessage(Msg.EnemyPose); p.Write(w);
             Broadcast(w, Channel.Unreliable);
         }
         _outEnemy.Clear();
@@ -445,7 +474,7 @@ public sealed class GameSession : IDisposable
         {
             _localPose.Seq = ++_poseSeq;
             _localPose.TimeMs = (uint)now;   // stamp at send time; the bridge always hands us the newest pose
-            var w = Protocol.Begin(Msg.Pose);
+            var w = BeginMessage(Msg.Pose);
             if (IsHost)
             {
                 Combat!.RecordPose(0, _localPose);
@@ -493,7 +522,7 @@ public sealed class GameSession : IDisposable
         foreach (var (id, corner) in a.Teleport)
         {
             if (!_players.ContainsKey(id)) continue;
-            var w = Protocol.Begin(Msg.Teleport); w.U8(id); w.U8((byte)corner);
+            var w = BeginMessage(Msg.Teleport); w.U8(id); w.U8((byte)corner);
             Broadcast(w, Channel.Reliable);
             _events.Enqueue(new(SessionEventKind.Teleport, id, corner.ToString(), ObjId: (uint)corner));
         }
@@ -501,23 +530,37 @@ public sealed class GameSession : IDisposable
         {
             _lastMatchSent = now;
             MatchViewAtMs = now;
-            var w = Protocol.Begin(Msg.Match); Match!.State.Write(w);
+            var w = BeginMessage(Msg.Match); Match!.State.Write(w);
             Broadcast(w, a.Changed ? Channel.Reliable : Channel.Unreliable);
         }
     }
 
     void SendHello()
     {
-        var w = Protocol.Begin(Msg.Hello);
+        var w = BeginMessage(Msg.Hello);
         w.Str(ModInfo.Version, 16); w.Str(_localName, 64);
         w.U8((byte)(_passwordHash?.Length ?? 0)); if (_passwordHash != null) w.Bytes(_passwordHash);
         _transport.Send(_hostConn, w.Span, Channel.Reliable);
+    }
+
+    // Unreliable updates can arrive after reliable travel, even on a return to the same map.
+    uint _mapGeneration;
+    static bool MapScoped(Msg type) => type is Msg.Pose or Msg.HitClaim or Msg.MapRequest
+        or Msg.ObjAnnounce or Msg.ObjState or Msg.ObjDestroy or Msg.EnemyAnnounce
+        or Msg.EnemyPose or Msg.EnemyState or Msg.EnemyDestroy or Msg.EnemyHit;
+
+    WireWriter BeginMessage(Msg type)
+    {
+        var w = Protocol.Begin(type);
+        if (MapScoped(type)) w.U32(_mapGeneration);
+        return w;
     }
 
     void OnData(int conn, byte[] data)
     {
         var r = new WireReader(data);
         var type = (Msg)r.U8();
+        if (MapScoped(type) && r.U32() != _mapGeneration) return;
         if (IsHost) HostReceive(conn, type, ref r);
         else if (conn == _hostConn) ClientReceive(type, ref r);
     }
@@ -536,7 +579,7 @@ public sealed class GameSession : IDisposable
                 var p = _players[id];
                 if (!p.Buffer.Add(pose, NowMs)) break;
                 Combat!.RecordPose(id, pose);
-                var w = Protocol.Begin(Msg.Pose); w.U8(id); PoseCodec.Write(w, pose);
+                var w = BeginMessage(Msg.Pose); w.U8(id); PoseCodec.Write(w, pose);
                 Broadcast(w, Channel.Unreliable, except: conn);
                 break;
             }
@@ -560,8 +603,15 @@ public sealed class GameSession : IDisposable
             case Msg.ObjAnnounce:
             {
                 var o = NetObject.ReadAnnounce(ref r);
-                if (!ValidId(o, id) || !AcceptAnnounce(o, id)) break;
-                var w = Protocol.Begin(Msg.ObjAnnounce); _objects[o.Id].WriteAnnounce(w);
+                if (!ValidId(o, id)) break;
+                if (!AcceptAnnounce(o, id))
+                {
+                    if (_objects.TryGetValue(o.Id, out var winner))
+                        SendObjStates([winner.Last], winner.Authority, -1, conn, Channel.Reliable);
+                    break;
+                }
+                _outObj.Remove(o.Id);
+                var w = BeginMessage(Msg.ObjAnnounce); _objects[o.Id].WriteAnnounce(w);
                 Broadcast(w, Channel.Reliable, except: conn);
                 _events.Enqueue(new(SessionEventKind.ObjectAnnounced, id, Obj: _objects[o.Id]));
                 break;
@@ -569,14 +619,25 @@ public sealed class GameSession : IDisposable
             case Msg.ObjState:
             {
                 r.U8();                                     // sender's claimed authority: the host uses the connection instead
+                uint seq = r.U32();
                 int n = r.U8();
                 var relay = new List<ObjState>(n);
                 double now = NowMs;
                 for (int i = 0; i < n; i++)
                 {
                     var st = ObjState.Read(ref r);
-                    if (_objects.TryGetValue(st.Id, out var o) && AcceptState(o, id, st, now))
-                    { relay.Add(st); _inObj.Add((st, id)); }
+                    if (!_objects.TryGetValue(st.Id, out var o) || !NewState(id, st.Id, seq)) continue;
+                    bool edge = o.Last.Flags != st.Flags || o.Authority != id;
+                    if (!AcceptState(o, id, st, now))
+                    {
+                        // Correct a predicted grab even if the holder is momentarily stationary.
+                        SendObjStates([o.Last], o.Authority, -1, conn, Channel.Reliable);
+                        continue;
+                    }
+                    _outObj.Remove(st.Id);
+                    _inObj.Add((st, id));
+                    if (edge) SendObjStates([st], id, conn, channel: Channel.Reliable);
+                    else relay.Add(st);
                 }
                 if (relay.Count > 0) SendObjStates(relay, id, except: conn);
                 break;
@@ -584,10 +645,10 @@ public sealed class GameSession : IDisposable
             case Msg.ObjDestroy:
             {
                 uint oid = r.U32();
-                if (_objects.TryGetValue(oid, out var o) && (o.Creator == id || o.Authority == id || o.Kind == ObjKind.Level))
+                if (_objects.TryGetValue(oid, out var o) && !HeldByOther(o, id, NowMs) && (o.Creator == id || o.Authority == id || o.Kind == ObjKind.Level))
                 {
                     _objects.Remove(oid);
-                    var w = Protocol.Begin(Msg.ObjDestroy); w.U32(oid);
+                    var w = BeginMessage(Msg.ObjDestroy); w.U32(oid);
                     Broadcast(w, Channel.Reliable, except: conn);
                     _events.Enqueue(new(SessionEventKind.ObjectDestroyed, id, ObjId: oid));
                 }
@@ -607,7 +668,7 @@ public sealed class GameSession : IDisposable
         else if (Admission?.Invoke(conn) is string why) reject = why;
         if (reject != null)
         {
-            var w = Protocol.Begin(Msg.Reject); w.Str(reject, 200);
+            var w = BeginMessage(Msg.Reject); w.Str(reject, 200);
             _transport.Send(conn, w.Span, Channel.Reliable);
             _pendingConns.Remove(conn);
             _kickAt[conn] = NowMs + 2000;   // the client disconnects itself on Reject; close it ourselves if it doesn't
@@ -621,8 +682,8 @@ public sealed class GameSession : IDisposable
         _players[id] = rp; _connToPlayer[conn] = id;
         Combat!.AddPlayer(id);
 
-        var wel = Protocol.Begin(Msg.Welcome);
-        wel.U8(id); Settings.Write(wel);
+        var wel = BeginMessage(Msg.Welcome);
+        wel.U8(id); Settings.Write(wel); wel.U32(_mapGeneration);
         wel.U8((byte)_players.Count);
         foreach (var p in _players.Values)
         { wel.U8(p.Id); wel.Str(p.Name, 64); wel.F32(p.Health); wel.U8((byte)p.Posture); wel.U16((ushort)p.Kills); wel.U16((ushort)p.Deaths); }
@@ -630,25 +691,25 @@ public sealed class GameSession : IDisposable
         // Everything already in the world, so the newcomer sees the same items in the same places.
         foreach (var o in _objects.Values)
         {
-            var oa = Protocol.Begin(Msg.ObjAnnounce); o.WriteAnnounce(oa);
+            var oa = BeginMessage(Msg.ObjAnnounce); o.WriteAnnounce(oa);
             _transport.Send(conn, oa.Span, Channel.Reliable);
         }
 
         // ... and the enemies already fighting, where they are now.
         foreach (var en in _enemies.Values)
         {
-            var ea = Protocol.Begin(Msg.EnemyAnnounce); en.Info.Write(ea);
+            var ea = BeginMessage(Msg.EnemyAnnounce); en.Info.Write(ea);
             _transport.Send(conn, ea.Span, Channel.Reliable);
-            if (en.Last != null) { var ep = Protocol.Begin(Msg.EnemyPose); en.Last.Write(ep); _transport.Send(conn, ep.Span, Channel.Reliable); }
+            if (en.Last != null) { var ep = BeginMessage(Msg.EnemyPose); en.Last.Write(ep); _transport.Send(conn, ep.Span, Channel.Reliable); }
         }
 
-        var j = Protocol.Begin(Msg.PlayerJoined); j.U8(id); j.Str(name, 64);
+        var j = BeginMessage(Msg.PlayerJoined); j.U8(id); j.Str(name, 64);
         Broadcast(j, Channel.Reliable, except: conn);
         _events.Enqueue(new(SessionEventKind.PlayerJoined, id, name));
         if (Match != null)
         {
             Match.AddPlayer(id);
-            var m = Protocol.Begin(Msg.Match); Match.State.Write(m);
+            var m = BeginMessage(Msg.Match); Match.State.Write(m);
             _transport.Send(conn, m.Span, Channel.Reliable);
         }
     }
@@ -707,7 +768,7 @@ public sealed class GameSession : IDisposable
         if (_players.TryGetValue(evt.TargetId, out var tp))
         { tp.Health = evt.NewHealth; tp.Posture = Combat.Players[evt.TargetId].Posture; tp.Deaths = Combat.Players[evt.TargetId].Deaths; }
         if (_players.TryGetValue(attacker, out var ap)) ap.Kills = Combat.Players[attacker].Kills;
-        var w = Protocol.Begin(Msg.Damage); evt.Write(w);
+        var w = BeginMessage(Msg.Damage); evt.Write(w);
         Broadcast(w, Channel.Reliable);
         _events.Enqueue(new(SessionEventKind.Damage, evt.TargetId, Damage: evt));
         if (Match != null)
@@ -719,7 +780,7 @@ public sealed class GameSession : IDisposable
 
     void SendState(byte id, float health, Posture posture, int kills, int deaths)
     {
-        var w = Protocol.Begin(Msg.PlayerState); w.U8(id); w.F32(health); w.U8((byte)posture); w.U16((ushort)kills); w.U16((ushort)deaths);
+        var w = BeginMessage(Msg.PlayerState); w.U8(id); w.F32(health); w.U8((byte)posture); w.U16((ushort)kills); w.U16((ushort)deaths);
         Broadcast(w, Channel.Reliable);
         _events.Enqueue(new(SessionEventKind.PlayerState, id, Health: health, Posture: posture));
     }
@@ -738,7 +799,7 @@ public sealed class GameSession : IDisposable
         {
             case Msg.Welcome:
             {
-                LocalId = r.U8(); Settings = ServerSettings.Read(ref r);
+                LocalId = r.U8(); Settings = ServerSettings.Read(ref r); _mapGeneration = r.U32();
                 int n = r.U8();
                 for (int i = 0; i < n; i++)
                 {
@@ -807,7 +868,7 @@ public sealed class GameSession : IDisposable
             }
             case Msg.MapChange:
             {
-                Settings.Map = r.Str();
+                Settings.Map = r.Str(); _mapGeneration = r.U32();
                 ClearMapState();
                 _events.Enqueue(new(SessionEventKind.MapChange, Text: Settings.Map));
                 break;
@@ -859,11 +920,12 @@ public sealed class GameSession : IDisposable
             }
             case Msg.ObjState:
             {
-                byte auth = r.U8(); int n = r.U8();
+                byte auth = r.U8(); uint seq = r.U32(); int n = r.U8();
                 for (int i = 0; i < n; i++)
                 {
                     var st = ObjState.Read(ref r);
-                    if (auth == LocalId || !_objects.TryGetValue(st.Id, out var o)) continue;
+                    if (!_objects.TryGetValue(st.Id, out var o) || !NewState(0, st.Id, seq) || auth == LocalId) continue;
+                    _outObj.Remove(st.Id);
                     o.Last = st; o.Authority = auth; o.LastUpdateMs = NowMs;
                     _inObj.Add((st, auth));
                 }
@@ -891,7 +953,16 @@ public sealed class GameSession : IDisposable
         if (!_connToPlayer.Remove(conn, out var id)) return;
         Combat!.RemovePlayer(id);
         _claimQueue.Remove(id);
-        var w = Protocol.Begin(Msg.PlayerLeft); w.U8(id); w.Str(reason, 128);
+        foreach (var key in _objectReceived.Keys.Where(k => k.Item1 == id).ToArray()) _objectReceived.Remove(key);
+        foreach (var obj in _objects.Values)
+        {
+            if (obj.Authority != id || (obj.Last.Flags & ObjFlags.Held) == 0) continue;
+            obj.Last.Flags &= ~ObjFlags.Held;
+            obj.Authority = 0;
+            _inObj.Add((obj.Last, 0));
+            SendObjStates([obj.Last], 0, -1, channel: Channel.Reliable);
+        }
+        var w = BeginMessage(Msg.PlayerLeft); w.U8(id); w.Str(reason, 128);
         Broadcast(w, Channel.Reliable);
         _events.Enqueue(new(SessionEventKind.PlayerLeft, id, reason));
         _players.Remove(id);
@@ -900,7 +971,7 @@ public sealed class GameSession : IDisposable
         foreach (var o in _objects.Values.Where(o => o.Kind == ObjKind.Spawned && o.Creator == id).ToList())
         {
             _objects.Remove(o.Id); _outObj.Remove(o.Id);
-            var d = Protocol.Begin(Msg.ObjDestroy); d.U32(o.Id);
+            var d = BeginMessage(Msg.ObjDestroy); d.U32(o.Id);
             Broadcast(d, Channel.Reliable);
             _events.Enqueue(new(SessionEventKind.ObjectDestroyed, id, ObjId: o.Id));
         }

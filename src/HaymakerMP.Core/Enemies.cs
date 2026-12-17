@@ -168,6 +168,21 @@ public sealed class NetEnemy
     public EnemyInfo Info = new();
     public EnemyPose? Last;                    // newest pose (host: as published by the game; client: as received)
     public readonly EnemyBuffer Buffer = new();
+    // Host only. Keep the sent snapshots, so the hit check can use the pose the guest saw.
+    internal readonly Queue<EnemyPose> Sent = new(8);
+    internal EnemyPose? AtImpact(uint target, double now, int limit)
+    {
+        if (target == 0 || unchecked((uint)now - target) > limit) return Last;
+        EnemyPose? closest = null;
+        double best = 80;
+        foreach (var pose in Sent)
+        {
+            if (unchecked((uint)now - pose.TimeMs) > limit) continue;
+            double delta = Math.Abs((double)unchecked((int)(pose.TimeMs - target)));
+            if (delta < best) { best = delta; closest = pose; }
+        }
+        return closest ?? Last;
+    }
     public double LastUpdateMs;
     public ushort Id => Info.Id;
     public float Health => Info.Health;
@@ -228,15 +243,15 @@ public static class EnemyCombat
         var limbVerdict = combat.CheckAttackerLimb(atk, c, speed);
         if (limbVerdict != null) return (limbVerdict.Value, null);
 
-        // The point must be on the enemy's body as the host last saw it (the client rendered ~140 ms in the past: loose radius).
+        var observed = enemy.AtImpact(c.TargetTimeMs, nowMs, cc.MaxRewindMs);
         byte bone = 0; float dist;
-        if (enemy.Last is { Bones.Count: > 0 } lp)
+        if (observed is { Bones.Count: > 0 } lp)
         {
             dist = float.MaxValue;
             foreach (var b in lp.Bones) { float d = Vector3.Distance(b.Position, c.ImpactPoint); if (d < dist) { dist = d; bone = b.BoneId; } }
             if (dist > cfg.HitRadius) return (HitVerdict.EnemyNotThere, null);
         }
-        else if (enemy.Last is { } rp) { if (Vector3.Distance(rp.Root, c.ImpactPoint) > cfg.RootHitRadius) return (HitVerdict.EnemyNotThere, null); }
+        else if (observed is { } rp) { if (Vector3.Distance(rp.Root, c.ImpactPoint) > cfg.RootHitRadius) return (HitVerdict.EnemyNotThere, null); }
         else return (HitVerdict.EnemyNotThere, null);
 
         var zone = EnemyBones.ZoneOf(bone);

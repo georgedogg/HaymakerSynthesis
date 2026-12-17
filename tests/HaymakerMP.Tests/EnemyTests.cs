@@ -250,6 +250,31 @@ public class EnemyTests
     }
 
     [Fact]
+    public void MovingEnemyUsesTheGuestsRenderedSnapshotWithinRewindLimit()
+    {
+        using var host = NewHost(out var ht);
+        using var a = NewClient(ht, "Alice");
+        var all = new[] { host, a };
+        Pump(all, 3000, () => a.IsActive);
+        host.AnnounceEnemy(Info(1));
+        var first = StandingPose(1, 100);
+        var head = BonePos(first, EnemyBones.Head);
+        a.SetLocalPose(Pose(head - new Vector3(60, 0, 170), head, new Vector3(800, 0, 0)));
+        host.PublishEnemyPose(first);
+        Pump(all, 1000, () => a.SampleEnemies().Any());
+        var viewed = Assert.Single(a.SampleEnemies()).pose;
+        Assert.NotEqual(0u, viewed.TimeMs);
+        host.PublishEnemyPose(StandingPose(1, 220));
+        Pump(all, 85);
+        void Punch() => a.SubmitEnemyHit(1, new HitClaim { Limb = Limb.RightHand,
+            ImpactPoint = head, ImpactVelocity = new(800, 0, 0), TargetTimeMs = viewed.TimeMs });
+        Punch();
+        Assert.Contains(Pump(all, 420), e => e.Kind == SessionEventKind.EnemyHit);
+        Punch();
+        Assert.DoesNotContain(Pump(all, 200), e => e.Kind == SessionEventKind.EnemyHit);
+    }
+
+    [Fact]
     public void ClientPunchOnPuppetBecomesAHostEnemyHit()
     {
         using var host = NewHost(out var ht);

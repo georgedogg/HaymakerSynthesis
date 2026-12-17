@@ -8,6 +8,7 @@
 -- Every location comes from K2_GetComponentLocation / K2_GetActorLocation, i.e. world space, never relative.
 local ue = require("ue")
 local M = {}
+local fighters = require("fighters")
 
 local HAND_GRIP = 1; local RIGHT_GRIP = 2; local BLOCKING = 32
 local HAND_MAX_FROM_HEAD = 160   -- cm; a physics hand further away is stuck/lagging (teleport, respawn)
@@ -73,6 +74,28 @@ end
 
 -- One hand: { loc, rot, vel, grip }, from the physics hand actor, else a motion controller component.
 local lastPos = {}
+-- Physics hands can report zero actor velocity while following the controller.
+-- Only sweep adjacent samples from the same tracking source; reject tracking jumps.
+local function tracked(side, source, now, h)
+    local old = lastPos[side]
+    lastPos[side] = { p = h.loc, t = now, source = source }
+    local dt = old and now - old.t
+    local native = finiteV(h.vel) and dist2(h.vel, { X=0,Y=0,Z=0 }) or 0
+    if native == 0 or native > 2500^2 then native, h.vel = 0, ue.vec(0,0,0) end
+    if old and source == old.source and dt >= 0.003 and dt <= 0.065 then
+        local p, a = h.loc, old.p
+        local travel = dist2(p, a)
+        local measured = travel / (dt * dt)
+        if measured <= 2400^2 and travel <= 60^2 then
+            h.prev = a
+            if measured > native then
+                h.vel = ue.vec((p.X-a.X)/dt, (p.Y-a.Y)/dt, (p.Z-a.Z)/dt)
+            end
+        end
+    end
+    return h
+end
+
 local function readHand(pawn, side, head, now)
     local actor = prop(pawn, side == "L" and "HandLeft" or "HandRight")
     if actor then
@@ -84,9 +107,7 @@ local function readHand(pawn, side, head, now)
             return { loc = copy(l), rot = { Pitch = r.Pitch, Yaw = r.Yaw, Roll = r.Roll }, vel = copy(v), grip = tonumber(g) or 0 }
         end)
         if ok and finiteV(h.loc) and dist2(h.loc, head) < HAND_MAX_FROM_HEAD ^ 2 then
-            if not finiteV(h.vel) then h.vel = ue.vec(0, 0, 0) end
-            lastPos[side] = { p = h.loc, t = now }
-            return h
+            return tracked(side, "hand", now, h)
         end
     end
     for _, name in ipairs(side == "L" and { "MotionControllerComponentLeft", "MotionControllerLeft" }
@@ -98,14 +119,7 @@ local function readHand(pawn, side, head, now)
                 return copy(a), { Pitch = b.Pitch, Yaw = b.Yaw, Roll = b.Roll }
             end)
             if ok and finiteV(l) and dist2(l, head) < HAND_MAX_FROM_HEAD ^ 2 then
-                local v = ue.vec(0, 0, 0)
-                local lp = lastPos[side]
-                if lp and now - lp.t > 0.001 and now - lp.t < 0.25 then
-                    local dt = now - lp.t
-                    v = ue.vec((l.X - lp.p.X) / dt, (l.Y - lp.p.Y) / dt, (l.Z - lp.p.Z) / dt)
-                end
-                lastPos[side] = { p = l, t = now }
-                return { loc = l, rot = r, vel = v, grip = 0 }
+                return tracked(side, name, now, { loc = l, rot = r, grip = 0 })
             end
         end
     end
@@ -146,7 +160,7 @@ function M.read()
     local rqx, rqy, rqz, rqw = ue.rot2quat(R.rot)
     local ll, rl, lv, rv = L.loc, R.loc, L.vel, R.vel
 
-    local flags = 0
+    local flags = (fighters.selected - 1) << 6
     if L.grip > 0.5 then flags = flags | HAND_GRIP end
     if R.grip > 0.5 then flags = flags | RIGHT_GRIP end
     -- Guard: both hands raised in front of the face.
@@ -174,7 +188,7 @@ function M.read()
         lv.X, lv.Y, lv.Z, rv.X, rv.Y, rv.Z, flags)
     return line, {
         root = root, head = head, yaw = hrot.Yaw,
-        lhand = ll, rhand = rl, lvel = lv, rvel = rv, flags = flags,
+        lhand = ll, rhand = rl, prevL = L.prev, prevR = R.prev, lvel = lv, rvel = rv, flags = flags,
     }
 end
 

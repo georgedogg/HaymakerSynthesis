@@ -6,6 +6,7 @@
 local ue = require("ue")
 local net = require("net")
 local maps = require("maps")
+local fighters = require("fighters")
 local M = { open = false }
 
 -- ------------------------------------------------------------------ layout constants (cm)
@@ -294,6 +295,10 @@ function pages.main(y)
                      { "Close", 1, function() M.close() end } })
         return
     end
+    y = row(y, { { "Fighter: " .. fighters.list[fighters.selected].label .. "  >", 1, function()
+        fighters.cycle()
+        dirty = true
+    end, COL.accent } })
     if not inSession() then
         y = row(y, { { "Create Server", 1, function() go("host") end, COL.accent },
                      { "Server Browser", 1, function() net.send("REFRESH") browser.page = 1 go("browser") end, COL.accent } })

@@ -4,6 +4,6 @@
   "EnableSteam": true,
   "EnableLan": true,
   "PoseSendHz": 40,
-  "InterpDelayMs": 90,
+  "InterpDelayMs": 60,
   "DefaultMaxPlayers": 4
 }

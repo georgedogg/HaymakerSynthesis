@@ -13,7 +13,7 @@ public class CodecTests
         LeftHand = new(new Vector3(x + 40, -220, 180), Quaternion.CreateFromYawPitchRoll(1.1f, -0.5f, 0.7f)),
         RightHand = new(new Vector3(x + 45, -280, 175), Quaternion.CreateFromYawPitchRoll(-2.0f, 0.4f, 0.2f)),
         LeftHandVelocity = new Vector3(850, -20, 13), RightHandVelocity = new Vector3(-30, 0, 4),
-        Flags = HandFlags.LeftGrip | HandFlags.Blocking,
+        Flags = HandFlags.LeftGrip | HandFlags.Blocking | (HandFlags)0xC0, // fourth NPC preset
     };
 
     static float AngleDeg(Quaternion a, Quaternion b) =>

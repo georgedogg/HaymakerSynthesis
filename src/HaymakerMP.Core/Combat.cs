@@ -259,6 +259,8 @@ public sealed class CombatAuthority
         // Smooth ramp from MinDamageSpeed to FullDamageSpeed, mildly super-linear beyond.
         float t = (speed - cfg.MinDamageSpeed) / (cfg.FullDamageSpeed - cfg.MinDamageSpeed);
         float baseDmg = t <= 1 ? cfg.MaxBaseDamage * t * t * (3 - 2 * t) : cfg.MaxBaseDamage * MathF.Min(1.5f, MathF.Pow(t, 0.5f));
+        // A validated contact at the threshold must survive rounding in the bridge.
+        if (speed >= cfg.MinDamageSpeed) baseDmg = MathF.Max(baseDmg, cfg.MaxBaseDamage * 0.10f);
         float zoneMul = zone switch { HitZone.Head => cfg.HeadMultiplier, HitZone.Torso => cfg.TorsoMultiplier, HitZone.Arm => cfg.ArmMultiplier, _ => cfg.LegMultiplier };
         float limbMul = c.Limb is Limb.LeftFoot or Limb.RightFoot or Limb.Knee ? cfg.KickMultiplier : 1f;
         float weaponMul = 1f + MathF.Min(c.WeaponMass, 4f) * 0.35f;

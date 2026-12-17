@@ -29,6 +29,7 @@ class Game:
         self.buf = b""
         self.events = []
         self.status = None
+        self.objects = {}
         self.remotes = {}
         self.servers = []
         self.me = None
@@ -55,6 +56,8 @@ class Game:
                 self.status = t
             elif t[0] == "R":
                 self.remotes[int(t[1])] = t
+            elif t[0] == "O":
+                self.objects[int(t[1])] = (int(t[2]), int(t[-1]))
             elif t[0] == "M":
                 self.me = t
             elif t[0] == "E":
@@ -128,13 +131,24 @@ try:
     check(ok, f"client joined (client={cli.status[1]} host players={host.status[4]})")
     cid = int(cli.status[2])
 
+    held = "20 0 100 0 0 0 1 0 0 0 1"
+    rest = "20 0 100 0 0 0 1 0 0 0 2"
+    host.frame(f"OA 8 0 TestBat {held}")
+    check(pump([host, cli], 2, until=lambda: any(e[1] == "OBJ" for e in cli.events)), "shared bat announced")
+    cli.frame(f"OS 8 {held}")
+    check(pump([host, cli], 1, until=lambda: cli.objects.get(8) == (0, 1)), "guest receives contested grab correction")
+    host.frame(f"OS 8 {rest}")
+    check(pump([host, cli], 1, until=lambda: cli.objects.get(8) == (0, 2)), "guest receives release")
+    cli.frame(f"OS 8 {held}")
+    check(pump([host, cli], 1, until=lambda: host.objects.get(8) == (cid, 1)), "host sees guest take released bat")
+
     # Pose streaming both ways at 72 fps for 1.5 s; client walks +X.
     t0 = time.time()
     jitter = []
     last = None
     while time.time() - t0 < 1.5:
         x = 300 + (time.time() - t0) * 100
-        cli.frame(pose(x, 0, 0)); host.frame(pose(0, 0, 0))
+        cli.frame(pose(x, 0, 0).rsplit(" ", 1)[0] + " 192"); host.frame(pose(0, 0, 0))
         if cid in host.remotes:
             rx = float(host.remotes[cid][6])
             if last is not None:
@@ -142,9 +156,10 @@ try:
             last = rx
         time.sleep(1 / 72)
     check(cid in host.remotes and 0 in cli.remotes, "both sides see the other's pose")
+    check(int(host.remotes[cid][-1]) == 192, "fourth fighter preset reaches host")
     back = sum(1 for d in jitter if d < -0.5)
     check(back == 0, f"remote motion monotonic (no snaps backwards; {len(jitter)} samples)")
-    check(abs(last - (300 + 150 - 9)) < 25, f"interpolated position ~{last:.0f} (sent up to 450, 90 ms delay)")
+    check(abs(last - (300 + 150 - 6)) < 25, f"interpolated position ~{last:.0f} (sent up to 450, 60 ms default delay)")
 
     # Client punches host in the head: hand at host's face moving 900 cm/s.
     fist = (8, 0, 160)

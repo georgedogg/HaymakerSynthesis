@@ -7,7 +7,7 @@ namespace HaymakerMP.Core;
 public static class ModInfo
 {
     /// <summary>Bump on any wire-format change. Clients with a different value are rejected with a clear message.</summary>
-    public const string Version = "0.4.1";
+    public const string Version = "0.4.2";
     public const int MaxPlayersHardLimit = 8;
 }
 

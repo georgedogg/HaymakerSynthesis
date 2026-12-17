@@ -57,7 +57,7 @@ local SHAPE_MAT = "/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"
 local GHOST_MGR_ARRAY = "AllocatedGhostPoses"   -- BP_GhostPoseManager_C, reached via GameInstance "Ghost Pose Manager"
 local AITARGET_CLASS = "/Game/BP_AITarget.BP_AITarget_C"
 local RETARGET_INTERVAL = 0.4
-local RETARGET_MARGIN = 80      -- cm a remote player must be closer than the host before enemies switch to them
+local RETARGET_MARGIN = 35      -- current target keeps a small advantage to prevent rapid switching
 local BODY_INTERVAL = 0.2       -- s between pose packets of a moving body
 local BODY_REST_CM = 1.0        -- max bone movement between samples that counts as at rest
 local BODY_REST_SAMPLES = 3
@@ -583,9 +583,10 @@ function retarget(now)
             pcall(function() loc = e.actor:K2_GetActorLocation() end)
             if loc then
                 local best, bestD = nil, hostLoc and ((loc.X - hostLoc.X) ^ 2 + (loc.Y - hostLoc.Y) ^ 2) or math.huge
-                bestD = math.sqrt(bestD) - RETARGET_MARGIN
+                bestD = math.sqrt(bestD) - (not e.targetRid and RETARGET_MARGIN or 0)
                 for _, t in ipairs(targets) do
                     local d = math.sqrt((loc.X - t.x) ^ 2 + (loc.Y - t.y) ^ 2)
+                    if t.rid == e.targetRid then d = d - RETARGET_MARGIN end
                     if d < bestD then best, bestD = t, d end
                 end
                 if best then
@@ -630,8 +631,7 @@ function M.onHit(t)
     local e = id and H.byId[id]
     if not e or not ue.valid(e.actor) or not dmg then return end
     local a = e.actor
-    local hp0 = tonumber(prop(a, "Health"))
-    local max = tonumber(prop(a, "Max Health")) or 100
+    local hp0, max = readState(a)
     local amount = dmg * max * DAMAGE_PER_MAXHP
     local pawn = ue.pawn()
     local comp
@@ -857,6 +857,7 @@ function M.onPose(t)
                             tonumber(t[i + 4]) or 0, tonumber(t[i + 5]) or 0, tonumber(t[i + 6]) or 0, tonumber(t[i + 7]) or 1 }
         i = i + 8
     end
+    pose.time = tonumber(t[i]) or 0
     pose.fresh = true
     C.pose[id] = pose
 end
@@ -1007,7 +1008,7 @@ local function weaponSegment(handProp, handPos)
     local now = os.clock()
     local prev = C.tips[handProp]
     local vel = { X = 0, Y = 0, Z = 0 }
-    if prev and now > prev.t then
+    if prev and now > prev.t and now - prev.t < 0.08 then
         local dt = now - prev.t
         vel = { X = (tip.X - prev.p.X) / dt, Y = (tip.Y - prev.p.Y) / dt, Z = (tip.Z - prev.p.Z) / dt }
     end
@@ -1022,15 +1023,15 @@ local function claim(id, limb, zone, point, vel, mass)
     local now = os.clock()
     if C.claimAt[key2] and now - C.claimAt[key2] < CLAIM_COOLDOWN then return end
     C.claimAt[key2] = now
-    net.send(string.format("EC %d %d %d %.1f %.1f %.1f %.0f %.0f %.0f 0 %.2f", id, limb, zone, point.X, point.Y, point.Z, vel.X, vel.Y, vel.Z, mass or 0))
+    net.send(string.format("EC %d %d %d %.1f %.1f %.1f %.0f %.0f %.0f %d %.2f", id, limb, zone, point.X, point.Y, point.Z, vel.X, vel.Y, vel.Z, C.pose[id].time or 0, mass or 0))
 end
 
 -- Called every tick after combat.detect(me) while in a session on the session map. me = pose.read() table.
 function M.detect(me)
     if net.isHost or not me or not next(C.puppets) then return end
     local hands = {
-        { prop = "HandLeft", hand = me.lhand, hvel = me.lvel, limb = 0 },
-        { prop = "HandRight", hand = me.rhand, hvel = me.rvel, limb = 1 },
+        { prop = "HandLeft", hand = me.lhand, prev = me.prevL, hvel = me.lvel, limb = 0 },
+        { prop = "HandRight", hand = me.rhand, prev = me.prevR, hvel = me.rvel, limb = 1 },
     }
     for _, h in ipairs(hands) do h.tip, h.tvel, h.mass = weaponSegment(h.prop, h.hand) end
     for id, p in pairs(C.puppets) do
@@ -1046,9 +1047,9 @@ function M.detect(me)
             if near then
                 for _, h in ipairs(hands) do
                     if h.tip then
-                        if speed(h.tvel) >= MIN_CLAIM_SPEED then
+                        if speed(h.tvel) >= MIN_CLAIM_SPEED and speed(h.hvel) * 2.4 >= MIN_CLAIM_SPEED then
                             local s = speed(h.tvel)
-                            local cap = math.min(s, speed(h.hvel) * 2.4 + MIN_CLAIM_SPEED, 2400)
+                            local cap = math.min(s, speed(h.hvel) * 2.4, 2400)
                             local v = { X = h.tvel.X / s * cap, Y = h.tvel.Y / s * cap, Z = h.tvel.Z / s * cap }
                             for k = 0, 8 do                              -- sample the weapon's length: ~12 cm steps
                                 local f = k / 8
@@ -1058,8 +1059,15 @@ function M.detect(me)
                             end
                         end
                     elseif speed(h.hvel) >= MIN_CLAIM_SPEED then
-                        local z = touching(pose, h.hand, CLAIM_REACH)
-                        if z then claim(id, h.limb, z, h.hand, h.hvel, 0) end
+                        local start = h.prev or h.hand
+                        local steps = math.max(1, math.ceil(math.sqrt(dist2(start, h.hand)) / 10))
+                        for i = 1, steps do
+                            local f = i / steps
+                            local pt = { X = start.X + (h.hand.X-start.X)*f, Y = start.Y + (h.hand.Y-start.Y)*f,
+                                         Z = start.Z + (h.hand.Z-start.Z)*f }
+                            local z = touching(pose, pt, CLAIM_REACH)
+                            if z then claim(id, h.limb, z, pt, h.hvel, 0) break end
+                        end
                     end
                 end
             end
